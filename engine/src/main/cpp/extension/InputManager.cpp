@@ -6,6 +6,10 @@
 
 
 #include "mlua.h"
+#include "lua_context.h"
+#include "LuaInterpreter.h"
+#include <algorithm>
+#include <cmath>
 #include<cstring>
 #include <unistd.h>
 
@@ -245,27 +249,51 @@ namespace autolua {
 
         auto x2 = luaL_checkint(L,3);
         auto y2 = luaL_checkint(L,4);
-        float time = luaL_checkint(L,5);
-        std::vector<Point> points;
-        auto count = std::round(time/50);
-        Pointer pointer;
-        pointer.x = x1;
-        pointer.y = y1;
-        pointer.major = self->majorDown_.next();
-        pointer.minor = self->minorDown_.next();
-        pointer.setFlag(Pointer::Target::kX |
-            Pointer::Target::kY |
-            Pointer::Target::kMajor |
-            Pointer::Target::kMinor);
-        for(auto & point : points){
-            usleep(50*1000);
-            pointer.tryChangeX(point.x);
-            pointer.tryChangeY(point.y);
-            pointer.tryChangeMajor(self->majorMove_.next());
-            pointer.tryChangeMinor(self->minorMove_.next());
+        int durationMs = std::max(20, (int)luaL_optint(L, 5, 300));
+        bool interrupted = false;
+        {
+            std::vector<Point> points;
+            int count = std::max(2, std::min(60, (int)std::round(durationMs / 20.0f)));
+            int stepMs = std::max(10, (int)std::round((float)durationMs / count));
+            generatePoints({(short)x1, (short)y1}, {(short)x2, (short)y2}, count, points);
+            Pointer pointer;
+            pointer.x = x1;
+            pointer.y = y1;
+            pointer.major = self->majorDown_.next();
+            pointer.minor = self->minorDown_.next();
+            pointer.setFlag(Pointer::Target::kX |
+                Pointer::Target::kY |
+                Pointer::Target::kMajor |
+                Pointer::Target::kMinor);
             self->syncPointer(&pointer);
+            auto* context = toLuaContext(L);
+            auto* signalEvent = context ? (LuaInterpreter::SignalEvent*)context->signalEvent : nullptr;
+            for(size_t i = 1; i < points.size(); ++i){
+                if (signalEvent) {
+                    auto locker = signalEvent->locker();
+                    int sigs = signalEvent->wait_for(locker, stepMs);
+                    if (sigs & (LuaInterpreter::SignalEvent::kQuit | LuaInterpreter::SignalEvent::kInterrupt)) {
+                        interrupted = true;
+                        break;
+                    }
+                } else {
+                    usleep((useconds_t)stepMs * 1000);
+                }
+                const auto& point = points[i];
+                pointer.tryChangeX(point.x);
+                pointer.tryChangeY(point.y);
+                pointer.tryChangeMajor(self->majorMove_.next());
+                pointer.tryChangeMinor(self->minorMove_.next());
+                self->syncPointer(&pointer);
+            }
+            if (pointer.id != -1) {
+                self->releasePointer(pointer.id);
+            }
         }
-        self->releasePointer(pointer.id);
+        if (interrupted) {
+            lua_pushstring(L, "interrupt");
+            return lua_error(L);
+        }
         return 0;
     }
 

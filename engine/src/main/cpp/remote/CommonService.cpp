@@ -38,8 +38,17 @@ void CommonService::onHandleMessage(int type, const char *data, int length) {
             interpreter_->execute(command.code(),
                                   codeMode,
                                   LuaInterpreter::kNone,
-                                  nullptr,
-                                  std::bind(&CommonService::onErrorCall,this,std::placeholders::_1));
+                                  [this](int resultCode, int resultIndex, lua_State* L) {
+                                      if (resultCode != LUA_OK && resultCode != LUA_ERRRUN && L) {
+                                          size_t sz = 0;
+                                          const char* err = lua_tolstring(L, -1, &sz);
+                                          std::string msg = err ? std::string(err, sz) : "script load error";
+                                          sendLog(3, "bootstrap", 0, msg);
+                                          if (logCallback_) logCallback_(3, "bootstrap", 0, msg);
+                                      }
+                                  },
+                                  std::bind(&CommonService::onErrorCall,this,std::placeholders::_1),
+                                  command.debug_bootstrap());
             break;
         }
         case MessageType::kInterrupt:{
@@ -138,7 +147,7 @@ void CommonService::onStateChange(ALEState state) {
 
 int CommonService::loadResource(LuaInterpreter::SignalEvent *signalEvent, const char *path,
                                    std::string &out) {
-    if(!hasServices(RemoteServerInfo::OBSERVER) || !isRunning()){
+    if(!hasServices(RemoteServerInfo::RESOURCE_PROVIDER) || !isRunning()){
         return 0;
     }
     GetResourceRequest request;
@@ -159,10 +168,13 @@ int CommonService::loadResource(LuaInterpreter::SignalEvent *signalEvent, const 
     });
     send(MessageType::kGetResource,data.c_str(),data.size());
     locker.lock();
-    signalEvent->wait(locker);
+    int sigs = signalEvent->wait(locker);
     signalEvent->clean(LuaInterpreter::SignalEvent::kAwake);
     locker.unlock();
     clearCallback(id);
+    if (sigs & (LuaInterpreter::SignalEvent::kInterrupt | LuaInterpreter::SignalEvent::kQuit)) {
+        return sigs;
+    }
     return r;
 }
 
@@ -170,7 +182,7 @@ int CommonService::loadResource(LuaInterpreter::SignalEvent *signalEvent, const 
 int CommonService::loadModule(LuaInterpreter::SignalEvent *signalEvent, const char *path,
                                  std::string &out, int &type) {
 
-    if(!hasServices(RemoteServerInfo::OBSERVER) || !isRunning()){
+    if(!hasServices(RemoteServerInfo::CODE_PROVIDER) || !isRunning()){
         return 0;
     }
     GetCodeRequest request;
@@ -197,10 +209,13 @@ int CommonService::loadModule(LuaInterpreter::SignalEvent *signalEvent, const ch
     });
     send(MessageType::kGetCode,data.c_str(),data.size());
     locker.lock();
-    signalEvent->wait(locker);
+    int sigs = signalEvent->wait(locker);
     signalEvent->clean(LuaInterpreter::SignalEvent::kAwake);
     locker.unlock();
     clearCallback(id);
+    if (sigs & (LuaInterpreter::SignalEvent::kInterrupt | LuaInterpreter::SignalEvent::kQuit)) {
+        return sigs;
+    }
     return r;
 }
 
@@ -228,7 +243,7 @@ void CommonService::putCallback(uint32_t id, CommonService::Callback callback) {
 
 int CommonService::loadFile(LuaInterpreter::SignalEvent *signalEvent, const char *path,
                                std::string &out, int &type) {
-    if(!hasServices(RemoteServerInfo::OBSERVER) || !isRunning()){
+    if(!hasServices(RemoteServerInfo::CODE_PROVIDER) || !isRunning()){
         return 0;
     }
     GetCodeRequest request;
@@ -255,10 +270,13 @@ int CommonService::loadFile(LuaInterpreter::SignalEvent *signalEvent, const char
     });
     send(MessageType::kGetCode,data.c_str(),data.size());
     locker.lock();
-    signalEvent->wait(locker);
+    int sigs = signalEvent->wait(locker);
     signalEvent->clean(LuaInterpreter::SignalEvent::kAwake);
     locker.unlock();
     clearCallback(id);
+    if (sigs & (LuaInterpreter::SignalEvent::kInterrupt | LuaInterpreter::SignalEvent::kQuit)) {
+        return sigs;
+    }
     return r;
 }
 
@@ -340,25 +358,43 @@ void CommonService::onHandleOtherMessage(int type, const char *data, int length)
     LOGE("unknown message type %d",type);
 }
 
-int CommonService::onErrorCall(struct lua_State *L) {
-    size_t size = 0;
-    const char* message = luaL_checklstring(L,-1,&size);
-    luaL_traceback(L,L,message,1);
-    message = luaL_checklstring(L,-1,&size);
-    lua_pop(L,1);
-    lua_Debug  debug;
-    bzero(&debug,sizeof debug);
-    lua_getstack(L,2,&debug);
-    lua_getinfo(L,"Sl",&debug);
+void CommonService::sendLog(int level, const char* source, int line, const std::string& message) {
+    if (!isRunning()) return;
     LogCommand command;
-    command.set_source(debug.source?debug.source:"");
-    command.set_line(debug.currentline);
-    command.set_message(message,size);
-    command.set_level(1);
+    command.set_source(source ? source : "");
+    command.set_line(line);
+    command.set_message(message);
+    command.set_level(level);
     std::string data;
     command.SerializeToString(&data);
-    send(MessageType::kLog,data.data(),data.size());
-    return 0;
+    send(MessageType::kLog, data.data(), (int)data.size());
+}
+
+int CommonService::onErrorCall(struct lua_State *L) {
+    size_t rawSize = 0;
+    const char* rawMsg = lua_tolstring(L, -1, &rawSize);
+    std::string raw = rawMsg ? std::string(rawMsg, rawSize) : "unknown error";
+    lua_Debug debug;
+    bzero(&debug, sizeof debug);
+    lua_getstack(L, 1, &debug);
+    lua_getinfo(L, "Sl", &debug);
+    const char* src = debug.source ? debug.source : "";
+    int line = debug.currentline;
+    bool isInterrupt = (raw == "interrupt") ||
+                       (raw.size() >= 11 && raw.compare(raw.size() - 11, 11, ": interrupt") == 0);
+    if (isInterrupt) {
+        std::string infoMsg = "脚本已停止";
+        sendLog(1, src, line, infoMsg);
+        if (logCallback_) logCallback_(1, src, line, infoMsg);
+        return 1;
+    }
+    luaL_traceback(L, L, raw.c_str(), 1);
+    size_t tbSize = 0;
+    const char* tb = lua_tolstring(L, -1, &tbSize);
+    std::string msg = tb ? std::string(tb, tbSize) : raw;
+    sendLog(3, src, line, msg);
+    if (logCallback_) logCallback_(3, src, line, msg);
+    return 1;
 }
 
 

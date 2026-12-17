@@ -27,10 +27,14 @@ namespace autolua {
 
     private:
         struct DeviceInfo {
-            int fd;
+            int fd = -1;
             std::unordered_set<int> keys;
         };
         DeviceInfo screenDevice_;
+        int absMinX_ = 0;
+        int absMaxX_ = 0;
+        int absMinY_ = 0;
+        int absMaxY_ = 0;
         std::vector<DeviceInfo> keyDevice_;
         std::array<bool,10> touchDown_{};
         int touchId_ = 1;

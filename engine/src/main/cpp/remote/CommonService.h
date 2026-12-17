@@ -33,6 +33,11 @@ public:
     void setLuaInterpreter(std::shared_ptr<LuaInterpreter> interpreter){
         interpreter_ = std::move(interpreter);
     }
+    using LogCallback = std::function<void(int level, const std::string& source, int line, const std::string& message)>;
+    void setLogCallback(LogCallback cb) {
+        logCallback_ = std::move(cb);
+    }
+    void sendLog(int level, const char* source, int line, const std::string& message);
     const std::string &getName(){
         return info_.name;
     }
@@ -44,6 +49,7 @@ public:
 protected:
     const RemoteServerInfo info_;
     std::shared_ptr<LuaInterpreter> interpreter_;
+    LogCallback logCallback_;
     void onHandleMessage(int type, const char* data, int length);
     virtual void onHandleOtherMessage(int type, const char* data, int length);
     virtual void send(int type, const char* data, int length) = 0;

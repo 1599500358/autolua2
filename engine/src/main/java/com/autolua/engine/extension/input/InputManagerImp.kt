@@ -11,8 +11,8 @@ import com.autolua.engine.common.Utils
 import com.autolua.engine.conceal.InputManagerWrap
 
 class InputManagerImp private constructor(): InputManager{
-  private val touchDevice:InputDevice = InputManagerWrap.getTouchDevice()
-  private val keyDevice:InputDevice = InputManagerWrap.getKeyboardDevice()
+  private val touchDevice:InputDevice? = InputManagerWrap.getTouchDevice()
+  private val keyDevice:InputDevice? = InputManagerWrap.getKeyboardDevice()
   private val pointersState = PointersState()
   private val pointerProperties = arrayOfNulls<PointerProperties>(PointersState.MAX_POINTERS)
   private val pointerCoords = arrayOfNulls<PointerCoords>(PointersState.MAX_POINTERS)
@@ -35,8 +35,8 @@ class InputManagerImp private constructor(): InputManager{
 
   init {
     initPointers()
-    Utils.log("InputManagerImp","touch device id = ${touchDevice.id}" +
-            " source = ${touchDevice.sources}")
+    Utils.log("InputManagerImp","touch device id = ${touchDevice?.id ?: -1}" +
+            " source = ${touchDevice?.sources ?: InputDevice.SOURCE_TOUCHSCREEN}")
   }
 
   private fun updateTouch(action: Int, pointerIndex: Int, buttons: Int): Boolean {
@@ -73,9 +73,9 @@ class InputManagerImp private constructor(): InputManager{
         buttons,
         1f,
         1f,
-        touchDevice.id,
+        touchDevice?.id ?: -1,
         0,
-        touchDevice.sources,
+        touchDevice?.sources ?: InputDevice.SOURCE_TOUCHSCREEN,
         0
       )
     Utils.log("InputManagerImp","injectInputEvent action = $action pointerIndex = $pointerIndex buttons = $buttons pointerCount = $pointerCount x = ${pointerCoords[0]?.x} y = ${pointerCoords[0]?.y}  major = ${pointerCoords[0]?.touchMajor} minor = ${pointerCoords[0]?.touchMinor} pressure = ${pointerCoords[0]?.pressure} size = ${pointerCoords[0]?.size}")
@@ -94,7 +94,7 @@ class InputManagerImp private constructor(): InputManager{
     if (index < 0) {
       throw LuaError("Pointer not found: $id")
     }
-    val pointer = pointersState.get(id)!!
+    val pointer = pointersState.get(index)!!
     Utils.log("InputManagerImp","syncPointer x = ${state.x} y = ${state.y} pressure = ${state.pressure} size = ${state.size} major = ${state.major} minor = ${state.minor}")
     if (state.x != null) {
       pointer.point.x = state.x!!
@@ -143,7 +143,7 @@ class InputManagerImp private constructor(): InputManager{
 
   private fun newKeyEvent(action: Int,now:Long, downTime:Long, keyCode: Int): KeyEvent {
 
-    return KeyEvent(downTime, now, action, keyCode, 0, 0, keyDevice.id, 0, 0, keyDevice.sources)
+    return KeyEvent(downTime, now, action, keyCode, 0, 0, keyDevice?.id ?: -1, 0, 0, keyDevice?.sources ?: InputDevice.SOURCE_KEYBOARD)
   }
   override fun keyDown(keyCode: Int):Boolean {
     if (keysDown.contains(keyCode)) {
@@ -177,7 +177,7 @@ class InputManagerImp private constructor(): InputManager{
   }
 
   private fun releaseAllKeys() {
-    for (keyCode in keysDown.keys) {
+    for (keyCode in keysDown.keys.toList()) {
       keyUp(keyCode)
     }
     keysDown.clear()

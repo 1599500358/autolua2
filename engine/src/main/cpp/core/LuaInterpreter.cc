@@ -17,10 +17,19 @@ LuaInterpreter::LuaInterpreter(std::shared_ptr<LuaStateFactory> factory)
       state_(ALEState::kIdle),
       destroy_(false)
 {
+    signalEvent_.setPauseCallback([this](bool paused) {
+        setStateAndNotify(paused ? ALEState::kPaused : ALEState::kRunning);
+    });
 }
 
 void LuaInterpreter::quit() {
-    ensureHasSignal(SignalEvent::kQuit);
+    {
+        auto locker = signalEvent_.locker();
+        signalEvent_.clean(SignalEvent::kPause | SignalEvent::kResume);
+        signalEvent_.add(SignalEvent::kQuit);
+        signalEvent_.notify();
+    }
+    installControlHook();
 }
 
 
@@ -54,6 +63,7 @@ void LuaInterpreter::onReleaseAllResource() {
     initializeLuaThreadCallback_ = nullptr;
     releaseLuaThreadCallback_ = nullptr;
     code_.clear();
+    bootstrapCode_.clear();
     codeType_ = nullptr;
     executeMode_ = kNone;
     callback_ = nullptr;
@@ -104,7 +114,8 @@ void LuaInterpreter::onReleaseLuaThreadBefore(std::function<void()> callback)
 
 
 int LuaInterpreter::execute(const std::string &code, CodeMode codeType,
-                            int executeMode, Callback callback, ErrorCallback errorCallback)
+                            int executeMode, Callback callback, ErrorCallback errorCallback,
+                            const std::string &bootstrapCode)
 {
     {
         std::shared_lock<std::shared_mutex> locker(stateMutex_);
@@ -116,6 +127,7 @@ int LuaInterpreter::execute(const std::string &code, CodeMode codeType,
         return 2;
     signalEvent_.add(SignalEvent::kExecute);
     code_ = code;
+    bootstrapCode_ = bootstrapCode;
     if(codeType == CodeMode::kTextOrBinary)
         codeType_ = "bt";
     else if(codeType == CodeMode::kBinary)
@@ -160,23 +172,23 @@ void LuaInterpreter::loop()
         }
         if(signals & SignalEvent::kInterrupt)
         {
-            signalEvent_.clean(SignalEvent::kInterrupt);
+            signalEvent_.clean(SignalEvent::kInterrupt | SignalEvent::kPause | SignalEvent::kResume);
             continue;
         }
         if(signals == SignalEvent::kNon) continue;
         else if(not(signals & SignalEvent::kExecute)){
+            if (signals & (SignalEvent::kPause | SignalEvent::kResume)) {
+                signalEvent_.clean(SignalEvent::kPause | SignalEvent::kResume);
+                continue;
+            }
             LOGE("LuaInterpreter now signal %s",signalEvent_.toString().c_str());
             LOGE("LuaInterpreter unexpected signal %d",signals);
             signalEvent_.set(SignalEvent::kNon);
             continue;
         }
-        signalEvent_.clean(SignalEvent::kExecute);
+        signalEvent_.clean(SignalEvent::kExecute | SignalEvent::kPause | SignalEvent::kResume);
         locker.unlock();
-        {
-            std::unique_lock<std::shared_mutex> stateLocker(stateMutex_);
-            state_ = ALEState::kRunning;
-        }
-        notifyStateChange(ALEState::kRunning);
+        setStateAndNotify(ALEState::kRunning);
         if(luaState_ == nullptr)
         {
             resetLuaState();
@@ -192,14 +204,29 @@ void LuaInterpreter::loop()
             lua_pushcclosure(luaState_,lErrorCallback,1);
         }
         LOGD("LuaInterpreter ready execute code");
-        int r = luaL_loadbufferx(luaState_,code_.c_str(),code_.size(),"bootstrap",codeType_);
-        LOGD("LuaInterpreter load buffer result = %d",r);
-        if(r == LUA_OK){
-            r = lua_pcall(luaState_,0,LUA_MULTRET,errorCallback_?-2:0);
-            LOGD("LuaInterpreter call result = %d",r);
+        int errFuncIdx = errorCallback_ ? luaTop + 1 : 0;
+        int r = LUA_OK;
+        if (!bootstrapCode_.empty()) {
+            r = luaL_loadbufferx(luaState_, bootstrapCode_.data(), bootstrapCode_.size(), "debug_bootstrap", "bt");
+            if (r == LUA_OK) {
+                r = lua_pcall(luaState_, 0, 0, errFuncIdx);
+            }
+        }
+        if (r == LUA_OK) {
+            r = luaL_loadbufferx(luaState_, code_.c_str(), code_.size(), "bootstrap", codeType_);
+            LOGD("LuaInterpreter load buffer result = %d", r);
+            if (r == LUA_OK) {
+                r = lua_pcall(luaState_, 0, LUA_MULTRET, errFuncIdx);
+                LOGD("LuaInterpreter call result = %d", r);
+            }
         }
         if(r != LUA_OK){
             LOGD("LuaInterpreter error %s",lua_tostring(luaState_,-1));
+        }
+        restoreControlHook(luaState_);
+        {
+            auto sigLock = signalEvent_.locker();
+            signalEvent_.clean(SignalEvent::kPause | SignalEvent::kResume);
         }
         if(LUA_TFUNCTION == lua_getglobal(luaState_,"OnStop")){
             lua_pcall(luaState_,0,0,errorCallback_?luaTop+1:0);
@@ -217,15 +244,16 @@ void LuaInterpreter::loop()
             LOGD("LuaInterpreter release lua_state");
             releaseLuaState();
         }
-        code_ = "";
+        code_.clear();
+        bootstrapCode_.clear();
         callback_ = nullptr;
         errorCallback_ = nullptr;
         LOGD("LuaInterpreter wait execute signal");
         {
-            std::unique_lock<std::shared_mutex> stateLocker(stateMutex_);
-            state_ = ALEState::kIdle;
+            auto sigLock = signalEvent_.locker();
+            signalEvent_.clean(SignalEvent::kInterrupt | SignalEvent::kPause | SignalEvent::kResume);
         }
-        notifyStateChange(ALEState::kIdle);
+        setStateAndNotify(ALEState::kIdle);
         locker.lock();
     }
     if(releaseLuaThreadCallback_)
@@ -247,7 +275,14 @@ void LuaInterpreter::resetLuaState()
     auto context = toLuaContext(L);
     context->signalEvent = &signalEvent_;
     context->interpreter = this;
-    luaState_ = L;
+    {
+        std::lock_guard<std::mutex> hlock(hookMutex_);
+        luaState_ = L;
+        hookInstalled_ = false;
+        savedHook_ = nullptr;
+        savedHookMask_ = 0;
+        savedHookCount_ = 0;
+    }
     injectMethod("sleep",lSleep);
     injectMethod("require",lRequire);
     injectMethod("loadfile",lLoadFile);
@@ -256,16 +291,141 @@ void LuaInterpreter::resetLuaState()
 
 void LuaInterpreter::releaseLuaState()
 {
-    if(luaState_){
-        luaFactory_->release(luaState_);
+    lua_State* toRelease = nullptr;
+    {
+        std::lock_guard<std::mutex> hlock(hookMutex_);
+        toRelease = luaState_;
         luaState_ = nullptr;
+        hookInstalled_ = false;
+        savedHook_ = nullptr;
+        savedHookMask_ = 0;
+        savedHookCount_ = 0;
+    }
+    if(toRelease){
+        luaFactory_->release(toRelease);
+    }
+}
+
+void LuaInterpreter::setStateAndNotify(ALEState state) {
+    {
+        std::unique_lock<std::shared_mutex> stateLocker(stateMutex_);
+        if (state_ == state) return;
+        state_ = state;
+    }
+    notifyStateChange(state);
+}
+
+void LuaInterpreter::installControlHook() {
+    std::lock_guard<std::mutex> hlock(hookMutex_);
+    if (!luaState_ || hookInstalled_) return;
+    lua_Hook cur = lua_gethook(luaState_);
+    if (cur != controlHook) {
+        savedHook_ = cur;
+        savedHookMask_ = lua_gethookmask(luaState_);
+        savedHookCount_ = lua_gethookcount(luaState_);
+    }
+    lua_sethook(luaState_, controlHook, savedHookMask_ | LUA_MASKCOUNT, 200);
+    hookInstalled_ = true;
+}
+
+void LuaInterpreter::restoreControlHook(lua_State* L) {
+    std::lock_guard<std::mutex> hlock(hookMutex_);
+    if (!hookInstalled_ || !L) return;
+    if (lua_gethook(L) == controlHook) {
+        lua_sethook(L, savedHook_, savedHookMask_, savedHookCount_);
+    }
+    hookInstalled_ = false;
+    savedHook_ = nullptr;
+    savedHookMask_ = 0;
+    savedHookCount_ = 0;
+}
+
+int LuaInterpreter::waitWhilePaused(std::unique_lock<std::mutex>& locker) {
+    if (!signalEvent_.has(SignalEvent::kPause) ||
+        signalEvent_.has(SignalEvent::kInterrupt) ||
+        signalEvent_.has(SignalEvent::kQuit)) {
+        return signalEvent_.currentSignals();
+    }
+    if (signalEvent_.has(SignalEvent::kResume)) {
+        signalEvent_.clean(SignalEvent::kPause | SignalEvent::kResume);
+        locker.unlock();
+        setStateAndNotify(ALEState::kRunning);
+        locker.lock();
+        return signalEvent_.currentSignals();
+    }
+    locker.unlock();
+    setStateAndNotify(ALEState::kPaused);
+    locker.lock();
+    while (signalEvent_.has(SignalEvent::kPause) &&
+           !signalEvent_.has(SignalEvent::kResume) &&
+           !signalEvent_.has(SignalEvent::kInterrupt) &&
+           !signalEvent_.has(SignalEvent::kQuit)) {
+        signalEvent_.waitRaw(locker);
+    }
+    int sigs = signalEvent_.currentSignals();
+    signalEvent_.clean(SignalEvent::kPause | SignalEvent::kResume);
+    if (!(sigs & (SignalEvent::kInterrupt | SignalEvent::kQuit))) {
+        locker.unlock();
+        setStateAndNotify(ALEState::kRunning);
+        locker.lock();
+    }
+    return sigs;
+}
+
+void LuaInterpreter::controlHook(lua_State* L, lua_Debug* ar) {
+    auto* context = toLuaContext(L);
+    if (!context || !context->interpreter) return;
+    auto* self = static_cast<LuaInterpreter*>(context->interpreter);
+    lua_Hook origHook = nullptr;
+    int origMask = 0;
+    {
+        std::lock_guard<std::mutex> hlock(self->hookMutex_);
+        if (self->hookInstalled_) {
+            origHook = self->savedHook_;
+            origMask = self->savedHookMask_;
+            int origCount = self->savedHookCount_;
+            if (lua_gethook(L) == controlHook) {
+                lua_sethook(L, origHook, origMask, origCount);
+            }
+            self->hookInstalled_ = false;
+            self->savedHook_ = nullptr;
+            self->savedHookMask_ = 0;
+            self->savedHookCount_ = 0;
+        }
+    }
+    bool shouldInterrupt = false;
+    {
+        auto locker = self->signalEvent_.locker();
+        int sigs = self->signalEvent_.currentSignals();
+        if (sigs & (SignalEvent::kQuit | SignalEvent::kInterrupt)) {
+            shouldInterrupt = true;
+        } else if (sigs & SignalEvent::kPause) {
+            sigs = self->waitWhilePaused(locker);
+            if (sigs & (SignalEvent::kQuit | SignalEvent::kInterrupt)) {
+                shouldInterrupt = true;
+            }
+        }
+    }
+    if (shouldInterrupt) {
+        lua_pushstring(L, "interrupt");
+        lua_error(L);
+        return;
+    }
+    if (origHook && ar && (origMask & (1 << ar->event))) {
+        origHook(L, ar);
     }
 }
 
 
 void LuaInterpreter::interrupt()
 {
-    ensureHasSignal(SignalEvent::kInterrupt);
+    {
+        auto locker = signalEvent_.locker();
+        signalEvent_.clean(SignalEvent::kPause | SignalEvent::kResume);
+        signalEvent_.add(SignalEvent::kInterrupt);
+        signalEvent_.notify();
+    }
+    installControlHook();
 }
 
 ALEState LuaInterpreter::getState()
@@ -278,9 +438,14 @@ ALEState LuaInterpreter::getState()
 int LuaInterpreter::lSleep(lua_State *L) {
     auto* self = (LuaInterpreter*)lua_touserdata(L, lua_upvalueindex(1));
     lua_Integer time = luaL_checkinteger(L,1);
-    auto & signalEvent = self->signalEvent_;
-    auto locker = self->signalEvent_.locker();
-    int signals = signalEvent.wait_for(locker,time);
+    if (time < 0) time = 0;
+    int signals = 0;
+    {
+        auto & signalEvent = self->signalEvent_;
+        auto locker = signalEvent.locker();
+        signals = signalEvent.wait_for(locker, (int)time);
+    }
+    self->restoreControlHook(L);
     if(signals & SignalEvent::kQuit || (signals & SignalEvent::kInterrupt)){
         lua_pushstring(L,"interrupt");
         lua_error(L);
@@ -309,11 +474,31 @@ void LuaInterpreter::notifyStateChange(ALEState state) {
 }
 
 void LuaInterpreter::pause() {
-    ensureHasSignal(SignalEvent::kPause);
+    if (getState() != ALEState::kRunning) return;
+    setStateAndNotify(ALEState::kPausing);
+    {
+        auto locker = signalEvent_.locker();
+        signalEvent_.clean(SignalEvent::kResume);
+        signalEvent_.add(SignalEvent::kPause);
+        signalEvent_.notify();
+    }
+    installControlHook();
 }
 
 void LuaInterpreter::resume() {
-    ensureHasSignal(SignalEvent::kResume);
+    auto cur = getState();
+    bool hadPause = false;
+    {
+        auto locker = signalEvent_.locker();
+        if (signalEvent_.has(SignalEvent::kPause) || cur == ALEState::kPausing || cur == ALEState::kPaused) {
+            hadPause = true;
+            signalEvent_.add(SignalEvent::kResume);
+            signalEvent_.notify();
+        }
+    }
+    if (hadPause && (cur == ALEState::kPausing || cur == ALEState::kPaused)) {
+        setStateAndNotify(ALEState::kResuming);
+    }
 }
 
 
@@ -488,23 +673,60 @@ int LuaInterpreter::rawRequire(struct lua_State *L) {
 
 int LuaInterpreter::SignalEvent::wait_for(std::unique_lock<std::mutex> &locker,
                                           int timeout) {
-    timeval startTime{};
-    gettimeofday(&startTime, nullptr);
-    condVal_.wait_for(locker,std::chrono::milliseconds(timeout),[this,&startTime,&timeout]{
-        if(signals_ & kQuit || (signals_ & kInterrupt))
-            return true;
-        if(signals_ & kPause){
-            if(signals_ & kResume){
-                signals_ &= ~kResume;
-                signals_ &= ~kPause;
-                timeval now{};
-                gettimeofday(&now, nullptr);
-                int64_t interval = (now.tv_sec - startTime.tv_sec)*1000+(now.tv_usec-startTime.tv_usec)/1000;
-                return interval >= timeout;
-            }
-            return false;
+    int64_t remainingMs = timeout > 0 ? timeout : 0;
+    while (true) {
+        if (signals_ & (kQuit | kInterrupt)) {
+            return signals_;
         }
-        return signals_ != 0;
-    });
-    return signals_;
+        if (signals_ & kPause) {
+            if (signals_ & kResume) {
+                signals_ &= ~(kPause | kResume);
+                if (pauseCallback_) {
+                    auto cb = pauseCallback_;
+                    locker.unlock();
+                    cb(false);
+                    locker.lock();
+                }
+                continue;
+            }
+            if (pauseCallback_) {
+                auto cb = pauseCallback_;
+                locker.unlock();
+                cb(true);
+                locker.lock();
+            }
+            while ((signals_ & kPause) && !(signals_ & (kResume | kInterrupt | kQuit))) {
+                condVal_.wait(locker);
+            }
+            if (signals_ & (kQuit | kInterrupt)) {
+                signals_ &= ~(kPause | kResume);
+                return signals_;
+            }
+            if (signals_ & kResume) {
+                signals_ &= ~(kPause | kResume);
+                if (pauseCallback_) {
+                    auto cb = pauseCallback_;
+                    locker.unlock();
+                    cb(false);
+                    locker.lock();
+                }
+            }
+            continue;
+        }
+        if (remainingMs <= 0) {
+            return signals_;
+        }
+        auto before = std::chrono::steady_clock::now();
+        condVal_.wait_for(locker, std::chrono::milliseconds(remainingMs), [this] {
+            return (signals_ & (kQuit | kInterrupt | kPause)) != 0;
+        });
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - before).count();
+        if (elapsed > 0) {
+            remainingMs -= elapsed;
+        }
+        if (remainingMs <= 0 && !(signals_ & kPause)) {
+            return signals_;
+        }
+    }
 }

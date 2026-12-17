@@ -2,6 +2,7 @@ package com.autolua.engine.extension.node
 
 import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.regex.Pattern
 
 class ByMatcher(private val node:AccessibilityNodeInfo, private val uiSelector: UiSelector, private val one: Boolean = true) {
 
@@ -29,6 +30,10 @@ class ByMatcher(private val node:AccessibilityNodeInfo, private val uiSelector: 
 
 
   companion object{
+    private fun matchesPattern(pattern: Pattern?, value: CharSequence?): Boolean {
+      return pattern == null || (value != null && pattern.matcher(value).matches())
+    }
+
     private fun matchesSelector(selector: UiSelector, node:AccessibilityNodeInfo, depth:Int, index:Int):Boolean{
       return (selector.minDepth == null || depth >= selector.minDepth!!)
               && (selector.maxDepth == null || depth <= selector.maxDepth!!)
@@ -42,11 +47,11 @@ class ByMatcher(private val node:AccessibilityNodeInfo, private val uiSelector: 
               && (selector.longClickable == null || node.isLongClickable == selector.longClickable!!)
               && (selector.scrollable == null || node.isScrollable == selector.scrollable!!)
               && (selector.selected == null || node.isSelected == selector.selected!!)
-              && (selector.desc == null || selector.desc!!.matcher(node.contentDescription).matches())
-              && (selector.clazz == null || selector.clazz!!.matcher(node.className).matches())
-              && (selector.pkg == null || selector.pkg!!.matcher(node.packageName).matches())
-              && (selector.res == null || selector.res!!.matcher(node.viewIdResourceName).matches())
-              && (selector.text == null || selector.text!!.matcher(node.text).matches())
+              && matchesPattern(selector.desc, node.contentDescription)
+              && matchesPattern(selector.clazz, node.className)
+              && matchesPattern(selector.pkg, node.packageName)
+              && matchesPattern(selector.res, node.viewIdResourceName)
+              && matchesPattern(selector.text, node.text)
               && matchesHint(selector, node)
               && matchesChild(selector, node, depth)
     }
@@ -54,7 +59,7 @@ class ByMatcher(private val node:AccessibilityNodeInfo, private val uiSelector: 
     private fun matchesHint(selector: UiSelector, node:AccessibilityNodeInfo):Boolean{
       if(Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
         return true
-      return (selector.hint == null || selector.hint!!.matcher(node.hintText).matches())
+      return matchesPattern(selector.hint, node.hintText)
     }
 
     private fun matchesChild(selector: UiSelector, node:AccessibilityNodeInfo,depth:Int):Boolean{

@@ -13,10 +13,12 @@
 #include <thread>
 
 #include "core/LuaInterpreter.h"
+#ifdef AUTOLUA_ENABLE_REMOTE
 #include <hv/EventLoop.h>
 #include "remote/ServiceManager.h"
 #include "DebugService.h"
 #include "FatherService.h"
+#endif
 #include "InputManager.h"
 #include "Display.h"
 
@@ -25,17 +27,22 @@ public:
     AutoLuaEngineService(JNIEnv*env, jobject obj,jobject display,jobject inputManager,bool isRoot);
     ~AutoLuaEngineService();
     int execute(const char*code,int32_t len,int codeType,int flags);
-    void startFatherService(const RemoteServerInfo& info);
     void interrupt();
+    void pause();
+    void resume();
     void setRootDir(const char*dir);
     int start();
     void stop();
     void waitForStop();
     void destroy();
+    void emitScriptLog(int level, const std::string& source, int line, const std::string& message);
+#ifdef AUTOLUA_ENABLE_REMOTE
+    void startFatherService(const RemoteServerInfo& info);
     bool addService(RemoteServerInfo info);
     void removeService(const std::string &name);
     void startDebugService(RemoteServerInfo info);
     void stopDebugService();
+#endif
     enum class Target:int {
         kEngine = 0,
         kWorker = 1,
@@ -46,7 +53,12 @@ public:
 private:
     void onRun();
     void notifyStateChanged(ALEState state);
-
+    static int lLogImpl(lua_State* L, AutoLuaEngineService* engine, int level);
+    static int lPrint(lua_State* L);
+    static int lLogD(lua_State* L);
+    static int lLogI(lua_State* L);
+    static int lLogW(lua_State* L);
+    static int lLogE(lua_State* L);
 
     std::string getRootDir();
 
@@ -56,16 +68,20 @@ private:
     std::atomic_bool running_;
     std::condition_variable condVal_;
     std::mutex mutex_;
+#ifdef AUTOLUA_ENABLE_REMOTE
     std::thread thread_;
+#endif
 
     Display display_;
     autolua::InputManager inputManager_;
 
+#ifdef AUTOLUA_ENABLE_REMOTE
     std::shared_ptr<hv::EventLoop> eventLoop_;
-    std::shared_ptr<LuaInterpreter> interpreter_;
     std::shared_ptr<ServiceManager> serviceManager_;
     std::shared_ptr<DebugService> debugService_;
     std::shared_ptr<FatherService> fatherService_;
+#endif
+    std::shared_ptr<LuaInterpreter> interpreter_;
 
     std::shared_ptr<LuaInterpreter::LuaStateFactory> luaStateFactory_;
     std::shared_ptr<LuaInterpreter::Observer> observer_;
@@ -83,6 +99,8 @@ private:
     jmethodID getFileMethodID;
     jmethodID getResourceMethodID;
     jmethodID onStateChangedMethodID;
+    jmethodID onScriptLogMethodID;
+    jmethodID dumpNodeHierarchyMethodID;
 
     jclass codeClazz;
     jfieldID codeTypeField;

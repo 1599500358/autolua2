@@ -1,110 +1,249 @@
 package com.autolua.autolua2.extension.imp
 
-
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.PixelFormat
-import android.os.Build
+import android.content.Intent
 import android.util.Log
-import android.util.LongSparseArray
 import android.view.WindowManager
-import android.widget.FrameLayout
 import android.widget.Toast
-import androidx.annotation.RequiresApi
+import com.autolua.autolua2.activity.ProjectActivity
+import com.autolua.autolua2.base.AppBootstrapImpl
 import com.autolua.autolua2.base.Configure
-import com.autolua.autolua2.base.Path
+import com.autolua.autolua2.base.ProjectUiHelper
 import com.autolua.autolua2.extension.FloatView
 import com.autolua.autolua2.extension.UserInterface
-import com.google.gson.Gson
-import com.google.gson.JsonNull
-import com.google.gson.JsonParser
-import com.immomo.mls.Constants
-import com.immomo.mls.InitData
-import com.immomo.mls.MLSInstance
-
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
-import kotlin.reflect.KMutableProperty
-import kotlin.reflect.full.declaredMemberProperties
-import kotlin.reflect.jvm.isAccessible
-import kotlin.reflect.jvm.javaType
 
-class UserInterfaceImp (): UserInterface {
-  private lateinit var windowManager:WindowManager
+class UserInterfaceImp : UserInterface {
+  private lateinit var windowManager: WindowManager
   private lateinit var context: Context
+
   @SuppressLint("StaticFieldLeak")
-  companion object{
-    val instance:UserInterfaceImp by lazy { UserInterfaceImp() }
+  companion object {
+    private const val TAG = "UserInterfaceImp"
+    private const val PROJECT_UI_SIGNAL_PREFIX = "project_ui_result_"
+    private const val PROJECT_UI_CONFIG_PREFIX = "project_ui_config_"
+    private const val PROJECT_UI_SHOWN_PREFIX = "project_ui_shown_"
+    private const val MANUAL_START_SKIP_WINDOW_MS = 5000L
+    private const val PROJECT_UI_SHOW_TIMEOUT_MS = 3000L
+    val instance: UserInterfaceImp by lazy { UserInterfaceImp() }
+
+    fun projectUiSignalKey(requestId: String): String = "$PROJECT_UI_SIGNAL_PREFIX$requestId"
+    fun projectUiConfigKey(requestId: String): String = "$PROJECT_UI_CONFIG_PREFIX$requestId"
+    fun projectUiShownKey(requestId: String): String = "$PROJECT_UI_SHOWN_PREFIX$requestId"
+  }
+
+  private val requestConfigFiles = ConcurrentHashMap<String, File>()
+
+  @Volatile
+  private var lastManualStartFromUiMs: Long = 0L
+
+  fun markManualStartFromUi() {
+    lastManualStartFromUiMs = System.currentTimeMillis()
+  }
+
+  fun clearManualStartFromUi() {
+    lastManualStartFromUiMs = 0L
   }
 
   fun init(context: Context) {
-    this.context = context
-    windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    this.context = context.applicationContext
+    windowManager = this.context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
   }
 
+  private var currentToast: Toast? = null
 
   override fun showToast(message: String, duration: Int) {
     CoroutineScope(Dispatchers.Main).launch {
-      Toast.makeText(context, message, duration).show()
+      currentToast?.cancel()
+      val t = Toast.makeText(context, message, duration)
+      currentToast = t
+      t.show()
     }
   }
 
+  override fun hideToast() {
+    CoroutineScope(Dispatchers.Main).launch {
+      currentToast?.cancel()
+      currentToast = null
+    }
+  }
 
-  override fun createView(uri: String, params:WindowManager.LayoutParams): FloatView? {
-    val floatView = FloatViewImp(windowManager,context,params)
-    if(!floatView.init(uri)){
+  override fun createView(uri: String, params: WindowManager.LayoutParams): FloatView? {
+    val floatView = FloatViewImp(windowManager, context, params)
+    if (!floatView.init(uri)) {
       return null
     }
     return floatView
   }
 
-  private val signals = ConcurrentHashMap <String,LinkedBlockingQueue<Any>>()
-
+  private val signals = ConcurrentHashMap<String, LinkedBlockingQueue<Any>>()
   private val lock = ReentrantReadWriteLock()
 
-  private fun getOrPutSignalQueue(signal: String):LinkedBlockingQueue<Any>{
-    var queue:LinkedBlockingQueue<Any>?
-    lock.read{
-      queue = signals[signal]
-    }
-    if(queue != null){
-      return queue!!
+  private fun getOrPutSignalQueue(signal: String): LinkedBlockingQueue<Any> {
+    lock.read {
+      signals[signal]?.let { return it }
     }
     val newQueue = LinkedBlockingQueue<Any>()
-    lock.write{
-      if(signals[signal] != null){
-        lock.writeLock().unlock()
-        return signals[signal]!!
-      }
+    lock.write {
+      signals[signal]?.let { return it }
       signals[signal] = newQueue
     }
     return newQueue
   }
 
   override fun putSignal(signal: String, data: Any?) {
-    val queue = getOrPutSignalQueue(signal)
-    queue.put(data)
+    if (data == null) return
+    getOrPutSignalQueue(signal).put(data)
   }
 
   override fun takeSignal(signal: String, timeout: Long): Any? {
     val queue = getOrPutSignalQueue(signal)
-    if(timeout>=0){
-      return queue.poll(timeout,java.util.concurrent.TimeUnit.MILLISECONDS)
+    val result = if (timeout >= 0) {
+      queue.poll(timeout, TimeUnit.MILLISECONDS)
+    } else {
+      queue.take()
     }
-    return queue.take()
+    if (result != null && isProjectUiSignal(signal)) {
+      signals.remove(signal, queue)
+    }
+    return result
+  }
+
+  private fun isProjectUiSignal(signal: String): Boolean {
+    return signal.startsWith(PROJECT_UI_SIGNAL_PREFIX) ||
+      signal.startsWith(PROJECT_UI_CONFIG_PREFIX) ||
+      signal.startsWith(PROJECT_UI_SHOWN_PREFIX)
+  }
+
+  fun notifyProjectUiShown(requestId: String) {
+    getOrPutSignalQueue(projectUiShownKey(requestId)).offer(true)
+  }
+
+  fun resolveProjectUi(requestId: String, result: String) {
+    val cfgFile = requestConfigFiles.remove(requestId)
+    val cfgKey = projectUiConfigKey(requestId)
+    if (result == "ok") {
+      val cfgText = try {
+        if (cfgFile != null && cfgFile.isFile) cfgFile.readText(Charsets.UTF_8) else null
+      } catch (t: Throwable) {
+        Log.w(TAG, "Failed to read config file after ProjectActivity ok: ${cfgFile?.absolutePath}", t)
+        null
+      }
+      signals.remove(cfgKey)
+      if (!cfgText.isNullOrEmpty()) {
+        getOrPutSignalQueue(cfgKey).offer(cfgText)
+      }
+    } else {
+      signals.remove(cfgKey)
+    }
+    getOrPutSignalQueue(projectUiShownKey(requestId)).offer(result == "ok")
+    getOrPutSignalQueue(projectUiSignalKey(requestId)).offer(result)
+  }
+
+  fun cancelAllProjectUiWaits() {
+    ProjectActivity.closeActiveWait(null, "cancel")
+    requestConfigFiles.clear()
+    for ((key, queue) in signals) {
+      when {
+        key.startsWith(PROJECT_UI_SIGNAL_PREFIX) -> queue.offer("cancel")
+        key.startsWith(PROJECT_UI_SHOWN_PREFIX) -> queue.offer(false)
+        key.startsWith(PROJECT_UI_CONFIG_PREFIX) -> signals.remove(key, queue)
+      }
+    }
+  }
+
+  override fun openProjectUi(requestId: String): String {
+    val now = System.currentTimeMillis()
+    if (now - lastManualStartFromUiMs in 0 until MANUAL_START_SKIP_WINDOW_MS) {
+      lastManualStartFromUiMs = 0L
+      return "skip"
+    }
+    val rootDir = AppBootstrapImpl.resolveProjectUiRoot(context).orEmpty()
+    if (rootDir.isBlank() || !ProjectUiHelper.hasUiEntry(rootDir)) {
+      return "no_ui"
+    }
+    val resKey = projectUiSignalKey(requestId)
+    val cfgKey = projectUiConfigKey(requestId)
+    val shownKey = projectUiShownKey(requestId)
+    signals.remove(resKey)
+    signals.remove(cfgKey)
+    signals.remove(shownKey)
+    val cfgFile = File(rootDir, "res/config.json")
+    ProjectUiHelper.ensureFileWritableByApp(cfgFile)
+    requestConfigFiles[requestId] = cfgFile
+    return try {
+      val intent = ProjectUiHelper.buildProjectActivityIntent(
+        context,
+        rootDir,
+        updateConfigure = false
+      ).apply {
+        putExtra(ProjectActivity.EXTRA_WAIT_REQUEST_ID, requestId)
+        addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        )
+      }
+      context.startActivity(intent)
+      val shown = getOrPutSignalQueue(shownKey).poll(
+        PROJECT_UI_SHOW_TIMEOUT_MS,
+        TimeUnit.MILLISECONDS
+      )
+      signals.remove(shownKey)
+      when (shown) {
+        true -> {
+          Log.i(TAG, "Opened ProjectActivity for script showUI (requestId=$requestId, remote=${Configure.isRemote})")
+          "opened"
+        }
+        false -> {
+          requestConfigFiles.remove(requestId)
+          "failed"
+        }
+        else -> {
+          requestConfigFiles.remove(requestId)
+          signals.remove(resKey)
+          signals.remove(cfgKey)
+          Log.w(TAG, "ProjectActivity did not start within ${PROJECT_UI_SHOW_TIMEOUT_MS}ms")
+          showToast("无法从后台弹出配置窗口，请授予悬浮窗权限或切回前台后重试", 1)
+          "blocked_bg"
+        }
+      }
+    } catch (t: Throwable) {
+      requestConfigFiles.remove(requestId)
+      signals.remove(shownKey)
+      Log.e(TAG, "Failed to open ProjectActivity for script showUI", t)
+      "failed"
+    }
+  }
+
+  override fun closeProjectUi(requestId: String) {
+    requestConfigFiles.remove(requestId)
+    signals.remove(projectUiConfigKey(requestId))
+    signals.remove(projectUiShownKey(requestId))?.offer(false)
+    signals.remove(projectUiSignalKey(requestId))?.offer("cancel")
+    ProjectActivity.closeActiveWait(requestId, "cancel")
   }
 
   override fun onRelease() {
+    ProjectActivity.closeActiveWait(null, "cancel")
+    requestConfigFiles.clear()
+    for ((key, queue) in signals) {
+      if (key.startsWith(PROJECT_UI_SHOWN_PREFIX)) {
+        queue.offer(false)
+      } else {
+        queue.offer("cancel")
+      }
+    }
     signals.clear()
   }
-
-
 }

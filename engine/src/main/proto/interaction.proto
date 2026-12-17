@@ -33,6 +33,9 @@ enum MessageType{
 
   kScreenShotRequest = 19;
   kScreenShotResponse = 20;
+
+  kDumpNodeRequest = 21;
+  kDumpNodeResponse = 22;
 };
 
 enum CodeType{
@@ -61,6 +64,8 @@ message NotifyState{
 message ExecuteCode{
   CodeType code_type = 2;
   bytes code = 3;
+  bool transient = 4;
+  bytes debug_bootstrap = 5;
 }
 
 enum CodeFromType {
@@ -126,6 +131,26 @@ message SetRootDirCommand {
   string root_dir = 1;
 }
 
+message ScreenShotRequest {
+  uint32 format = 1;
+  uint32 quality = 2;
+  uint32 max_width = 3;
+}
+
 message ScreenShotResponse{
   bytes data = 1;
+  uint32 format = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message DumpNodeRequest {
+  uint32 id = 1;
+  bool visible_only = 2;
+}
+
+message DumpNodeResponse {
+  uint32 id = 1;
+  string json = 2;
+  string error = 3;
 }

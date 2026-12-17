@@ -6,6 +6,7 @@ interface Transporter {
   fun send(data: ByteArray)
   fun setOnMessage(callback: (data: ByteArray) -> Unit)
   fun setOnOtherMessage(callback: (data: ByteArray) -> Unit)
+  fun setOnClose(callback: () -> Unit) {}
   fun rawWrite(data: ByteArray)
-  fun rawRead():ByteArray?
+  fun rawRead(): ByteArray?
 }

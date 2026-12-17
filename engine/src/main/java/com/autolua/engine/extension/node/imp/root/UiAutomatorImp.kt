@@ -54,13 +54,18 @@ class UiAutomatorImp:UiAutomator {
 
   override fun getRootInActiveWindow(): UiObject {
     ensureInit()
-    var r: AccessibilityNodeInfo?
+    val deadline = SystemClock.uptimeMillis() + ROOT_WINDOW_TIMEOUT_MS
     while (true) {
-      r = uiAutomation!!.rootInActiveWindow
-      if (r != null) break
+      val r = uiAutomation?.rootInActiveWindow
+      if (r != null) return UiObject(r)
+      if (Thread.currentThread().isInterrupted) {
+        throw RuntimeException("interrupt")
+      }
+      if (SystemClock.uptimeMillis() >= deadline) {
+        throw RuntimeException("getRootInActiveWindow timeout")
+      }
       SystemClock.sleep(60)
     }
-    return UiObject(r!!)
   }
 
   override fun setText(text: String): Boolean {
@@ -80,5 +85,6 @@ class UiAutomatorImp:UiAutomator {
 
   companion object{
     private const val MAX_CONNECT_SUM = 100
+    private const val ROOT_WINDOW_TIMEOUT_MS = 3000L
   }
 }

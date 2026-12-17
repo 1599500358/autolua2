@@ -98,13 +98,28 @@ class TransportImp(private val ios:InputStream,
   }
   private var readThread = Thread(this::onRead)
   private var writeThread = Thread(this::onWrite)
+  @Volatile
+  private var stopped = false
+  @Volatile
+  private var onClose: (() -> Unit)? = null
+  private var closeNotified = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  private fun notifyClosedOnce() {
+    if (closeNotified.compareAndSet(false, true)) {
+      onClose?.invoke()
+    }
+  }
+
   override fun start() {
     readThread.start()
     writeThread.start()
   }
   override fun stop() {
+    stopped = true
     readThread.interrupt()
     writeThread.interrupt()
+    threadPool.shutdownNow()
+    notifyClosedOnce()
   }
 
 
@@ -171,15 +186,21 @@ class TransportImp(private val ios:InputStream,
 
   private val threadPool = Executors.newFixedThreadPool(2)
   private fun onRead(){
-    while(true){
-      val data = readOneMessage()
-      if(data != null){
-        threadPool.submit {
-          onMessage?.invoke(data)
+    try {
+      while(!stopped){
+        val data = readOneMessage()
+        if(data != null){
+          threadPool.submit {
+            onMessage?.invoke(data)
+          }
+        }else{
+          break
         }
-      }else{
-        break
       }
+    } catch (_: Throwable) {
+      // ignore on shutdown
+    } finally {
+      notifyClosedOnce()
     }
   }
 
@@ -212,6 +233,10 @@ class TransportImp(private val ios:InputStream,
   private var onOtherMessage:((data:ByteArray)->Unit)? = null
   override fun setOnOtherMessage(callback: (data: ByteArray) -> Unit) {
     onOtherMessage = callback
+  }
+
+  override fun setOnClose(callback: () -> Unit) {
+    onClose = callback
   }
 
   override fun rawWrite(data: ByteArray) {

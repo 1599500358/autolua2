@@ -4,6 +4,9 @@
 
 #ifndef AUTOLUA2_DEBUGSERVICE_H
 #define AUTOLUA2_DEBUGSERVICE_H
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include "CommonService.h"
 #include "hv/EventLoop.h"
 #include "hv/TcpServer.h"
@@ -29,12 +32,27 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return state_;
     }
-    void onScreenShotRequest(std::function<void(std::vector<uint8_t>&)> handler){
+    using ScreenShotHandler = std::function<void(uint32_t format, uint32_t quality, uint32_t maxWidth,
+                                                 std::vector<uint8_t>& out, uint32_t& outW, uint32_t& outH)>;
+    using DumpNodeHandler = std::function<std::string(bool visibleOnly, std::string& outError)>;
+    void onScreenShotRequest(ScreenShotHandler handler){
         screenShotListener_ = std::move(handler);
+    }
+    void onDumpNodeRequest(DumpNodeHandler handler){
+        dumpNodeListener_ = std::move(handler);
     }
 private:
     void onHandleOtherMessage(int type, const char* data, int length) override;
-    std::function<void(std::vector<uint8_t>&)> screenShotListener_;
+    void enqueueAuxTask(std::function<void()> task);
+    void auxWorkerLoop();
+    void stopAuxWorker();
+    ScreenShotHandler screenShotListener_;
+    DumpNodeHandler dumpNodeListener_;
+    std::mutex auxMutex_;
+    std::condition_variable auxCv_;
+    std::deque<std::function<void()>> auxQueue_;
+    bool auxStop_{false};
+    std::thread auxThread_;
     std::shared_ptr<hv::EventLoop> loop_;
     std::mutex mutex_;
     ALEState state_;

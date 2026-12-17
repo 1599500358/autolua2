@@ -8,7 +8,7 @@
 namespace autolua {
     JavaInputManager::JavaInputManager(jobject obj) {
         JNIEnv*env = GetJNIEnv();
-        object_ = env->NewWeakGlobalRef(obj);
+        object_ = obj ? env->NewGlobalRef(obj) : nullptr;
 
         jclass jc = env->FindClass("com/autolua/engine/extension/input/InputManager");
         syncPointerMethodID = env->GetMethodID(jc,"syncPointer", "(Lcom/autolua/engine/extension/input/InputManager$PointerState;)Z");
@@ -16,7 +16,7 @@ namespace autolua {
         keyDownMethodID = env->GetMethodID(jc,"keyDown", "(I)Z");
         keyUpMethodID = env->GetMethodID(jc,"keyUp", "(I)Z");
         releaseAllDownMethodID = env->GetMethodID(jc,"releaseAllDown","()V");
-        class_ = (jclass)env->NewWeakGlobalRef(jc);
+        class_ = jc ? (jclass)env->NewGlobalRef(jc) : nullptr;
         env->DeleteLocalRef(jc);
     }
 
@@ -86,7 +86,15 @@ namespace autolua {
 
     JavaInputManager::~JavaInputManager() {
         JNIEnv*env = GetJNIEnv();
-        env->DeleteWeakGlobalRef(object_);
-        env->DeleteWeakGlobalRef(class_);
+        if (env) {
+            if (object_) {
+                env->DeleteGlobalRef(object_);
+                object_ = nullptr;
+            }
+            if (class_) {
+                env->DeleteGlobalRef(class_);
+                class_ = nullptr;
+            }
+        }
     }
 } // autolua

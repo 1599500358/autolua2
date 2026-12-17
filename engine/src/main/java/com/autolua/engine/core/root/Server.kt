@@ -1,6 +1,8 @@
 package com.autolua.engine.core.root
 
 import android.annotation.SuppressLint
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.os.Parcel
 import android.os.Parcelable
 import com.autolua.engine.base.MethodCache
@@ -19,13 +21,13 @@ import java.util.concurrent.CountDownLatch
 import kotlin.system.exitProcess
 
 
-class Server {
-  private val transporter: Transporter = TransportImp(System.`in`,System.err,true)
+class Server(private val transporter: Transporter) {
   private lateinit var engine: AutoLuaEngine
   private val observer:Observer<AutoLuaEngine.State> = newService(InvokePackage.OBSERVER)
   private val codeProvider: AutoLuaEngine.CodeProvider = newService(InvokePackage.CODE_PROVIDER)
   private val resourceProvider: AutoLuaEngine.ResourceProvider = newService(InvokePackage.RESOURCE_PROVIDER)
   private val latch = CountDownLatch(1)
+  @Volatile private var closing = false
   private val methodCache = MethodCache()
   private val uiAutomator = UiAutomatorImp()
 
@@ -33,18 +35,46 @@ class Server {
     transporter.start()
     latch.await()
     onDestroy()
-    transporter.rawWrite("exit".toByteArray())
   }
 
   private fun onDestroy(){
-    engine.stop()
-    Thread.sleep(3000)
-    transporter.stop()
-    uiAutomator.destroy()
+    closing = true
+    dataCallbackManager.clear()
+    Thread({
+      try { Thread.sleep(2500L) } catch (_: InterruptedException) {}
+      Runtime.getRuntime().halt(0)
+    }, "AutoLua-ServerExitGuard").apply { isDaemon = true; start() }
+    if (::engine.isInitialized) {
+      runCatching { engine.stop() }
+      runCatching { engine.destroy() }
+    }
+    runCatching { uiAutomator.destroy() }
+    runCatching { transporter.rawWrite("exit".toByteArray(Charsets.UTF_8)) }
+    runCatching { transporter.stop() }
   }
 
   private fun findMethod(name:String,args: Array<out Any>?):Method{
     val clazz = AutoLuaEngine::class.java
+    val argCount = args?.size ?: 0
+    val candidates = clazz.methods.filter { it.name == name && it.parameterTypes.size == argCount }
+    if (candidates.size == 1) {
+      return candidates[0]
+    }
+    if (candidates.size > 1 && args != null) {
+      val exact = candidates.firstOrNull { m ->
+        m.parameterTypes.indices.all { i ->
+          val arg = args[i] ?: return@all true
+          val pt = m.parameterTypes[i]
+          pt.isInstance(arg) ||
+            (pt == Int::class.javaPrimitiveType && arg is Int) ||
+            (pt == Long::class.javaPrimitiveType && arg is Long) ||
+            (pt == Boolean::class.javaPrimitiveType && arg is Boolean) ||
+            (pt == Double::class.javaPrimitiveType && arg is Double) ||
+            (pt == Float::class.javaPrimitiveType && arg is Float)
+        }
+      }
+      if (exact != null) return exact
+    }
     return methodCache.findMethod(clazz,name) ?: throw NoSuchMethodException(name)
   }
 
@@ -61,6 +91,12 @@ class Server {
     try{
       if(methodName == "destroy"){
         latch.countDown()
+        dataCallbackManager.clear()
+        response.writeNoException()
+        response.writeValue(null)
+      }else if(methodName == "interrupt"){
+        engine.interrupt()
+        dataCallbackManager.cancelInterruptible()
         response.writeNoException()
         response.writeValue(null)
       }else{
@@ -82,6 +118,11 @@ class Server {
   }
 
   private fun initTransporter(){
+    transporter.setOnClose {
+      closing = true
+      dataCallbackManager.clear()
+      latch.countDown()
+    }
     transporter.setOnMessage {
       val parcel = Parcel.obtain()
       parcel.unmarshall(it,0,it.size)
@@ -96,7 +137,9 @@ class Server {
         }
       }else{
         val id = parcel.readInt()
-        dataCallbackManager.notify(id,parcel)
+        if (!dataCallbackManager.notify(id, parcel)) {
+          parcel.recycle()
+        }
       }
     }
   }
@@ -160,10 +203,52 @@ class Server {
   }
 
   companion object{
+    private fun connectTransport(args: Array<String>): Transporter {
+      val socketName = args.firstOrNull { it.startsWith("--socket=") }
+        ?.removePrefix("--socket=")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+      val socketOnly = args.contains("--socket-only")
+      if (socketName != null) {
+        val maxAttempts = if (socketOnly) 25 else 1
+        var lastErr: Throwable? = null
+        for (attempt in 1..maxAttempts) {
+          try {
+            val sock = LocalSocket()
+            sock.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
+            if (!socketOnly) {
+              TransportImp(System.`in`, System.err, true).rawWrite("uds_ok".toByteArray(Charsets.UTF_8))
+            }
+            return LocalSocketTransport(sock)
+          } catch (t: Throwable) {
+            lastErr = t
+            if (attempt < maxAttempts) {
+              Thread.sleep(200)
+            }
+          }
+        }
+        val t = lastErr ?: IllegalStateException("LocalSocket connect failed")
+        println("LocalSocket IPC connect failed ($socketName): ${t.message}; socketOnly=$socketOnly")
+        if (socketOnly) {
+          throw t
+        }
+        val fallback = TransportImp(System.`in`, System.err, true)
+        fallback.rawWrite("uds_fail".toByteArray(Charsets.UTF_8))
+        return fallback
+      }
+      return TransportImp(System.`in`, System.err, true)
+    }
+
     @JvmStatic
     fun main(args: Array<String>){
       Utils.inRootProcess = true
-      val server = Server()
+      val transport = try {
+        connectTransport(args)
+      } catch (t: Throwable) {
+        t.printStackTrace(System.err)
+        exitProcess(2)
+      }
+      val server = Server(transport)
       if(!server.init()){
         exitProcess(1)
       }else{
@@ -184,15 +269,36 @@ class Server {
   }
 
   private fun invoke(serviceId:UInt, method:Method, args:Array<out Any>?):Any?{
-    val parcel = Parcel.obtain()
-    val callId = dataCallbackManager.create()
-    val invokePackage = InvokePackage(serviceId,callId,method.name,args)
-    parcel.writeByte(1)
-    parcel.writeValue(invokePackage)
-    val data = parcel.marshall()
-    parcel.recycle()
-    transporter.send(data)
-    val response = dataCallbackManager.waitAndRemote(callId,0)
+    val interruptible = serviceId != InvokePackage.OBSERVER && method.declaringClass != Releasable::class.java
+    if (closing) {
+      if (interruptible) {
+        throw RuntimeException("interrupt")
+      }
+      return null
+    }
+    val callId = dataCallbackManager.create(interruptible)
+    val response = try {
+      val parcel = Parcel.obtain()
+      val data = try {
+        val invokePackage = InvokePackage(serviceId,callId,method.name,args)
+        parcel.writeByte(1)
+        parcel.writeValue(invokePackage)
+        parcel.marshall()
+      } finally {
+        parcel.recycle()
+      }
+      transporter.send(data)
+      dataCallbackManager.waitAndRemote(callId, 0)
+    } catch (e: Throwable) {
+      dataCallbackManager.remove(callId)
+      throw e
+    }
+    if (response == null) {
+      if (interruptible) {
+        throw RuntimeException("interrupt")
+      }
+      return null
+    }
     try{
       Utils.log("server","invoke wait response ${response.dataSize()}  ${response.dataPosition()}")
       response.readException()

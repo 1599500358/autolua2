@@ -89,6 +89,9 @@ public class SurfaceControlWrap {
         try{
             aClass.getMethod("setDisplaySize",IBinder.class,int.class,int.class)
                     .invoke(null,displayToken,width,height);
+        }catch (NoSuchMethodException ignored)
+        {
+            // Removed on Android 14+; ImageReader surface + setDisplayProjection define the size
         }catch (Throwable throwable)
         {
             throw new RuntimeException(throwable);

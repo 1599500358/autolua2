@@ -137,6 +137,23 @@ public:
             return signals_;
         }
 
+        void waitRaw(std::unique_lock<std::mutex>& locker){
+            condVal_.wait(locker);
+        }
+
+        template <typename Rep, typename Period>
+        void waitForRaw(std::unique_lock<std::mutex>& locker, std::chrono::duration<Rep, Period> dur){
+            condVal_.wait_for(locker, dur);
+        }
+
+        int currentSignals() const {
+            return signals_;
+        }
+
+        void setPauseCallback(std::function<void(bool)> cb){
+            pauseCallback_ = std::move(cb);
+        }
+
         int wait_for(std::unique_lock<std::mutex>& locker,int timeout);
 
 
@@ -144,6 +161,7 @@ public:
         int signals_ = 0;
         std::mutex mutex_;
         std::condition_variable condVal_;
+        std::function<void(bool)> pauseCallback_;
     };
 
     class LuaStateFactory {
@@ -189,11 +207,13 @@ public:
     //返回错误代码，0表示成功，1表示已经不在空闲状态，2表示正在启动执行，3表示已经或正在销毁
     int execute(const std::string &code, CodeMode codeType =CodeMode::kTextOrBinary,
                 int executeMode=kNone,
-                Callback callback = nullptr, ErrorCallback errorCallback= nullptr);
+                Callback callback = nullptr, ErrorCallback errorCallback= nullptr,
+                const std::string &bootstrapCode = "");
     void interrupt();
     void pause();
     void resume();
     ALEState getState();
+    SignalEvent* signalEvent() { return &signalEvent_; }
     void quit();
     void destroy();
 private:
@@ -206,7 +226,12 @@ private:
     static int lLoadResource(struct lua_State*L);
 
     void injectMethod(const char* name,lua_CFunction func);
+    void setStateAndNotify(ALEState state);
     void notifyStateChange(ALEState state);
+    void installControlHook();
+    void restoreControlHook(struct lua_State* L);
+    static void controlHook(struct lua_State* L, struct lua_Debug* ar);
+    int waitWhilePaused(std::unique_lock<std::mutex>& locker);
     void loop();
     void resetLuaState();
     void releaseLuaState();
@@ -227,8 +252,14 @@ private:
     std::set<std::shared_ptr<LuaInterpreter::CodeProvider>> codeProviders_;
 
     struct lua_State* luaState_;
+    std::mutex hookMutex_;
+    bool hookInstalled_ = false;
+    lua_Hook savedHook_ = nullptr;
+    int savedHookMask_ = 0;
+    int savedHookCount_ = 0;
 
     std::string code_;
+    std::string bootstrapCode_;
     const char* codeType_;
     int executeMode_;
     Callback callback_;

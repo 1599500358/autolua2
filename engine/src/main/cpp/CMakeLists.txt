@@ -12,6 +12,22 @@ cmake_minimum_required(VERSION 3.22.1)
 project("engine")
 set(CMAKE_CXX_STANDARD 17)
 
+# 强制关闭全局 BUILD_SHARED_LIBS，防止 cjson 污染 protobuf 与 85 个 absl 共享库
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_AND_STATIC_LIBS OFF CACHE BOOL "" FORCE)
+set(CJSON_OVERRIDE_BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+set(CJSON_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(ENABLE_CJSON_TEST OFF CACHE BOOL "" FORCE)
+set(ENABLE_CJSON_UNINSTALL OFF CACHE BOOL "" FORCE)
+set(ENABLE_TARGET_EXPORT OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_LIBPROTOC OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_PROTOC_BINARIES OFF CACHE BOOL "" FORCE)
+set(protobuf_INSTALL OFF CACHE BOOL "" FORCE)
+set(ABSL_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+
+option(AUTOLUA_ENABLE_REMOTE "Build remote debug service (libhv/protobuf/remote)" ON)
 
 #compile lua
 add_definitions(-DLUA_DL_DLOPEN -DLUA_COMPAT_5_3 -DLUA_USE_LINUX)
@@ -23,16 +39,23 @@ list(REMOVE_ITEM LUA_DIR "${MY_LUA_DIR}/lua.c"
 add_library(lua_static STATIC ${LUA_DIR})
 
 
-#compile libhv
-option(BUILD_SHARED "Build shared library" OFF)
-option(BUILD_STATIC "Build static library" ON)
-option(BUILD_EXAMPLES "Build examples" OFF)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/3rd/libhv)
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/libhv/include)
+if(AUTOLUA_ENABLE_REMOTE)
+    #compile libhv
+    option(BUILD_SHARED "Build shared library" OFF)
+    option(BUILD_STATIC "Build static library" ON)
+    option(BUILD_EXAMPLES "Build examples" OFF)
+    set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(BUILD_STATIC ON CACHE BOOL "" FORCE)
+    set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/3rd/libhv)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/libhv/include)
+endif()
 
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/base)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/base BASE_DIR)
+list(REMOVE_DUPLICATES BASE_DIR)
+# Touch CMakeLists whenever adding new base files (LuaCrypto.cpp)
 add_library(engine_base SHARED
         # List C/C++ source files with relative paths to this CMakeLists.txt.
         ${BASE_DIR})
@@ -49,16 +72,16 @@ add_library(engine_core STATIC
         # List C/C++ source files with relative paths to this CMakeLists.txt.
         ${CORE_DIR})
 
-option(BUILD_SHARED_AND_STATIC_LIBS "Build both shared and static libraries" ON)
-option(CJSON_BUILD_SHARED_LIBS "Build shared library" OFF)
 set(MY_CJSON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/3rd/cjson)
 add_subdirectory(${MY_CJSON_DIR})
 include_directories(${MY_CJSON_DIR})
 
 
 include_directories(.)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/remote)
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/remote)
+if(AUTOLUA_ENABLE_REMOTE)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/remote)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/remote)
+endif()
 
 option(VISION_SHARED "Build shared library" OFF)
 option(VISION_STATIC "Build static library" ON)
@@ -88,10 +111,10 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         lua_static
         engine_base
         engine_core
-        hv_static
         cjson
-        remote
-
         extension
-
 )
+if(AUTOLUA_ENABLE_REMOTE)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE AUTOLUA_ENABLE_REMOTE=1)
+    target_link_libraries(${CMAKE_PROJECT_NAME} hv_static remote)
+endif()

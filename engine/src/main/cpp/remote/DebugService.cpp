@@ -8,9 +8,11 @@
 #include "DebugService.h"
 #include "lua_context.h"
 #include "JsonRPCParser.h"
+#include "util.h"
 #define  LENGTH_FIELD_BYTES 4
 #define  LENGTH_FIELD_OFFSET 0
 #define  HEADER_LENGTH (LENGTH_FIELD_BYTES+1)
+#define  DEBUG_SERVICE_MAX_PACKAGE_LENGTH (16 * 1024 * 1024)
 
 
 DebugService::DebugService(const RemoteServerInfo info, std::shared_ptr<RPCParser> parser,
@@ -20,7 +22,7 @@ DebugService::DebugService(const RemoteServerInfo info, std::shared_ptr<RPCParse
                            client_(loop),
                            state_(ALEState::kIdle){
     unpack_setting_t setting{};
-    setting.package_max_length = DEFAULT_PACKAGE_MAX_LENGTH;
+    setting.package_max_length = DEBUG_SERVICE_MAX_PACKAGE_LENGTH;
     setting.mode = UNPACK_BY_LENGTH_FIELD;
     setting.length_field_bytes = LENGTH_FIELD_BYTES;
     setting.length_field_offset = LENGTH_FIELD_OFFSET;
@@ -33,6 +35,7 @@ DebugService::DebugService(const RemoteServerInfo info, std::shared_ptr<RPCParse
 }
 
 DebugService::~DebugService() {
+    stopAuxWorker();
     client_.closesocket();
 }
 
@@ -94,9 +97,6 @@ void DebugService::stop() {
 
 void DebugService::setup(struct lua_State *L) {
     CommonService::setup(L);
-    lua_pushlightuserdata(L,this);
-    lua_pushcclosure(L,lPrint,1);
-    lua_setglobal(L,"print");
 }
 static void toString(lua_State*L,int index,std::string &out)
 {
@@ -208,7 +208,9 @@ void DebugService::onStop(const std::shared_ptr<DebugService> self) {
         return;
     }
     self->changeAndNotifyState(ALEState::kStopping);
-    self->client_.channel->close(true);
+    if (self->client_.channel) {
+        self->client_.channel->close(true);
+    }
 }
 
 void DebugService::notifyStateChange(ALEState state) {
@@ -221,18 +223,140 @@ void DebugService::changeAndNotifyState(ALEState state) {
     notifyStateChange(state);
 }
 
-void DebugService::onHandleOtherMessage(int type, const char *data, int length) {
-    if(type == MessageType::kScreenShotRequest){
-        std::vector<uint8_t> bytes;
-        if(screenShotListener_){
-            screenShotListener_(bytes);
+void DebugService::enqueueAuxTask(std::function<void()> task) {
+    std::lock_guard<std::mutex> lock(auxMutex_);
+    if (auxStop_) {
+        return;
+    }
+    if (!auxThread_.joinable()) {
+        auxThread_ = std::thread(&DebugService::auxWorkerLoop, this);
+    }
+    auxQueue_.push_back(std::move(task));
+    auxCv_.notify_one();
+}
+
+void DebugService::auxWorkerLoop() {
+    JavaVM* jvm = GetJavaVM();
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (jvm && jvm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        attached = (jvm->AttachCurrentThread(&env, nullptr) == JNI_OK);
+    }
+    while (true) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(auxMutex_);
+            auxCv_.wait(lock, [this]() { return auxStop_ || !auxQueue_.empty(); });
+            if (auxStop_) {
+                break;
+            }
+            task = std::move(auxQueue_.front());
+            auxQueue_.pop_front();
         }
-        ScreenShotResponse response;
-        response.set_data(bytes.data(),bytes.size());
-        std::string responseData;
-        response.SerializeToString(&responseData);
-        send(MessageType::kScreenShotResponse, responseData.data(), responseData.size());
-    }else{
+        if (task) {
+            try {
+                task();
+            } catch (const std::exception& e) {
+                LOGE("DebugService aux task error: %s", e.what());
+            } catch (...) {
+                LOGE("DebugService aux task unknown error");
+            }
+        }
+    }
+    if (attached && jvm) {
+        jvm->DetachCurrentThread();
+    }
+}
+
+void DebugService::stopAuxWorker() {
+    {
+        std::lock_guard<std::mutex> lock(auxMutex_);
+        if (auxStop_) {
+            return;
+        }
+        auxStop_ = true;
+        auxQueue_.clear();
+    }
+    auxCv_.notify_all();
+    if (auxThread_.joinable()) {
+        if (auxThread_.get_id() == std::this_thread::get_id()) {
+            auxThread_.detach();
+        } else {
+            auxThread_.join();
+        }
+    }
+}
+
+void DebugService::onHandleOtherMessage(int type, const char *data, int length) {
+    if (type == MessageType::kScreenShotRequest) {
+        uint32_t format = 0;
+        uint32_t quality = 80;
+        uint32_t maxWidth = 0;
+        if (data && length > 0) {
+            ScreenShotRequest req;
+            if (req.ParseFromArray(data, length)) {
+                format = req.format();
+                if (req.quality() > 0) {
+                    quality = req.quality();
+                }
+                maxWidth = req.max_width();
+            }
+        }
+        std::weak_ptr<CommonService> weakSelf = weak_from_this();
+        enqueueAuxTask([weakSelf, format, quality, maxWidth]() {
+            auto base = weakSelf.lock();
+            if (!base) return;
+            auto self = std::static_pointer_cast<DebugService>(base);
+            if (!self->isRunning()) return;
+            std::vector<uint8_t> bytes;
+            uint32_t outW = 0;
+            uint32_t outH = 0;
+            if (self->screenShotListener_) {
+                self->screenShotListener_(format, quality, maxWidth, bytes, outW, outH);
+            }
+            if (!self->isRunning()) return;
+            ScreenShotResponse response;
+            response.set_data(bytes.data(), bytes.size());
+            response.set_format(format);
+            if (outW > 0) response.set_width(outW);
+            if (outH > 0) response.set_height(outH);
+            std::string responseData;
+            response.SerializeToString(&responseData);
+            self->send(MessageType::kScreenShotResponse, responseData.data(), (int)responseData.size());
+        });
+    } else if (type == MessageType::kDumpNodeRequest) {
+        uint32_t reqId = 0;
+        bool visibleOnly = false;
+        if (data && length > 0) {
+            DumpNodeRequest req;
+            if (req.ParseFromArray(data, length)) {
+                reqId = req.id();
+                visibleOnly = req.visible_only();
+            }
+        }
+        std::weak_ptr<CommonService> weakSelf = weak_from_this();
+        enqueueAuxTask([weakSelf, reqId, visibleOnly]() {
+            auto base = weakSelf.lock();
+            if (!base) return;
+            auto self = std::static_pointer_cast<DebugService>(base);
+            if (!self->isRunning()) return;
+            std::string error;
+            std::string json;
+            if (self->dumpNodeListener_) {
+                json = self->dumpNodeListener_(visibleOnly, error);
+            } else {
+                error = "DumpNode handler not attached";
+            }
+            if (!self->isRunning()) return;
+            DumpNodeResponse response;
+            response.set_id(reqId);
+            response.set_json(json);
+            response.set_error(error);
+            std::string responseData;
+            response.SerializeToString(&responseData);
+            self->send(MessageType::kDumpNodeResponse, responseData.data(), (int)responseData.size());
+        });
+    } else {
         CommonService::onHandleOtherMessage(type,data,length);
     }
 }

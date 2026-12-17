@@ -68,6 +68,8 @@ tasks.register<Exec>("generateProto") {
   dependsOn("unzipProtoc")
   group = "customTasks"
   description = "Generates Cpp source files from proto files."
+  inputs.dir(protoSrcDir)
+  outputs.dir(protoOutDir)
   val protoc = layout.buildDirectory.file("protoc/bin/protoc").get().asFile.absolutePath
   val protoFiles = fileTree(protoSrcDir) {
     include("**/*.proto")
@@ -108,9 +110,10 @@ android {
   }
 
   sourceSets {
-    getByName("main"){
-      java.srcDirs("src/main/java","build/generated/source/proto/java")
+    getByName("main") {
+      java.srcDirs("src/main/java")
     }
+    maybeCreate("agent").java.srcDir("build/generated/source/proto/java")
   }
 
 
@@ -124,10 +127,40 @@ android {
     consumerProguardFiles("consumer-rules.pro")
     externalNativeBuild {
       cmake {
-        arguments ("-DANDROID_STL=c++_shared")
-        cppFlags ("-frtti"," -fexceptions","-std=c++17")
-        cFlags ("-fPIE"," -fexceptions")
-        abiFilters ("armeabi-v7a", "arm64-v8a","x86","x86_64")
+        arguments ("-DANDROID_STL=c++_shared", "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--gc-sections")
+        cppFlags ("-frtti","-fexceptions","-std=c++17","-ffunction-sections","-fdata-sections")
+        cFlags ("-fPIE","-fexceptions","-ffunction-sections","-fdata-sections")
+      }
+    }
+  }
+
+  val defaultAbis = listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+  val requestedAgentAbis = providers.gradleProperty("agentAbis").orNull
+    ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    .ifEmpty { defaultAbis }
+  val requestedStandaloneAbis = providers.gradleProperty("standaloneAbis").orNull
+    ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    .ifEmpty { defaultAbis }
+
+  flavorDimensions += "mode"
+  productFlavors {
+    create("agent") {
+      dimension = "mode"
+      isDefault = true
+      externalNativeBuild {
+        cmake {
+          arguments ("-DAUTOLUA_ENABLE_REMOTE=ON")
+          abiFilters.addAll(requestedAgentAbis)
+        }
+      }
+    }
+    create("standalone") {
+      dimension = "mode"
+      externalNativeBuild {
+        cmake {
+          arguments ("-DAUTOLUA_ENABLE_REMOTE=OFF")
+          abiFilters.addAll(requestedStandaloneAbis)
+        }
       }
     }
   }
@@ -166,13 +199,12 @@ dependencies {
   implementation(libs.androidx.appcompat)
   implementation(libs.material)
   implementation(libs.gson)
-  implementation(libs.protobuf.javalite)
+  add("agentApi", libs.protobuf.javalite)
   implementation(libs.androidx.uiautomator)
   implementation (libs.kotlin.reflect)
   testImplementation(libs.junit)
   androidTestImplementation(libs.androidx.junit)
   androidTestImplementation(libs.androidx.espresso.core)
-  implementation(kotlin("reflect"))
 }
 
 

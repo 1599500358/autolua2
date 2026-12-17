@@ -35,8 +35,8 @@ class AutoLuaEngineOnLocal (private val codeProvider: com.autolua.engine.core.co
   private val environment: List<Environment<*>> = listOf(),
   private val localServices: List<LocalService<*>> = listOf(),
   private val remoteServices: List<RemoteServerConfigure> = listOf(),
-  display:Display = EmptyDisplay(),
-  inputManager: InputManager = EmptyInputManager(),
+  private val display:Display = EmptyDisplay(),
+  private val inputManager: InputManager = EmptyInputManager(),
   isRoot:Boolean = false,
   private val uiAutomator: UiAutomator? = null)
   : AutoLuaEngine,CodeProvider by codeProvider,
@@ -64,6 +64,14 @@ class AutoLuaEngineOnLocal (private val codeProvider: com.autolua.engine.core.co
       System.loadLibrary("engine")
     }
     private const val TAG = "AutoLuaEngineOnLocal"
+    const val SCRIPT_LOG_PREFIX = "@AL2LOG:"
+    @Volatile
+    private var scriptLogListener: ((level: Int, source: String, line: Int, message: String) -> Unit)? = null
+
+    fun setScriptLogListener(listener: ((level: Int, source: String, line: Int, message: String) -> Unit)?) {
+      scriptLogListener = listener
+    }
+
     external fun changeLogChannel(channel: Int)
 //    fun debuggerConfigure2RemoteServerConfigure(configure: DebuggerConfigure):RemoteServerConfigure{
 //      val remoteServerConfigure = RemoteServerConfigure("debugger",configure.port)
@@ -77,9 +85,36 @@ class AutoLuaEngineOnLocal (private val codeProvider: com.autolua.engine.core.co
 //      return remoteServerConfigure
 //    }
   }
+  private fun onScriptLog(level: Int, source: String?, line: Int, messageBytes: ByteArray?) {
+    val msg = if (messageBytes != null) String(messageBytes, Charsets.UTF_8) else ""
+    val src = source ?: ""
+    if (com.autolua.engine.common.Utils.inRootProcess) {
+      val obj = org.json.JSONObject()
+      obj.put("lv", level)
+      obj.put("s", src)
+      obj.put("ln", line)
+      obj.put("m", msg)
+      println(SCRIPT_LOG_PREFIX + obj.toString())
+      System.out.flush()
+    } else {
+      when (level) {
+        0 -> android.util.Log.d("AutoLuaScript", "[$src:$line] $msg")
+        2 -> android.util.Log.w("AutoLuaScript", "[$src:$line] $msg")
+        3 -> android.util.Log.e("AutoLuaScript", "[$src:$line] $msg")
+        else -> android.util.Log.i("AutoLuaScript", "[$src:$line] $msg")
+      }
+      scriptLogListener?.invoke(level, src, line, msg)
+    }
+  }
+
   private fun onStateChanged(state:Int,target:Int){
     com.autolua.engine.common.Utils.log(TAG,"onStateChanged  ${AutoLuaEngine.Target.fromInt(target)}  ${State.fromInt(state)}")
     notifyObservers(State.fromInt(state),target)
+  }
+
+  private fun dumpNodeHierarchy(visibleOnly: Boolean): String {
+    val ua = uiAutomator ?: throw IllegalStateException("UiAutomator unavailable")
+    return ua.dumpHierarchyJson(visibleOnly)
   }
   private external fun start(ptr:Long):Int
   private external fun setRootDir(ptr:Long,rootDir:String)
@@ -297,6 +332,14 @@ class AutoLuaEngineOnLocal (private val codeProvider: com.autolua.engine.core.co
   private external fun interruptNative(ptr:Long)
   override fun interrupt() {
     interruptNative(nativePtr)
+  }
+  private external fun pauseNative(ptr:Long)
+  override fun pause() {
+    pauseNative(nativePtr)
+  }
+  private external fun resumeNative(ptr:Long)
+  override fun resume() {
+    resumeNative(nativePtr)
   }
 
 

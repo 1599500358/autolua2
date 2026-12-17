@@ -7,9 +7,11 @@ set(CMAKE_CXX_STANDARD 17)
 
 set(PROTO_DIR ${PROJECT_SOURCE_DIR}/../../../../build/generated/source/proto/cpp)
 
-set(protobuf_INSTALL OFF)
-set(protobuf_BUILD_TESTS OFF)
-set(protobuf_BUILD_PROTOC_BINARIES OFF)
+set(protobuf_INSTALL OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_PROTOC_BINARIES OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_LIBPROTOC OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../3rd/protobuf ${CMAKE_CURRENT_BINARY_DIR}/protobuf)
 
@@ -18,7 +20,7 @@ include_directories(${PROTO_DIR})
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR} SRC_LIST)
 aux_source_directory(${PROTO_DIR} MY_PROTO_LIST)
 
-add_library(remote SHARED
+add_library(remote STATIC
         ${SRC_LIST}
         ${MY_PROTO_LIST}
         ./composite/CodeProviderComposite.cpp

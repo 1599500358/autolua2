@@ -44,12 +44,14 @@ interface AutoLuaEngine: Observable<AutoLuaEngine.State> {
   /**
    * worker 相关的方法
    */
-  fun execute(script:String,flags: Int = FLAG_NOT_RETAIN_LUA):Int
+  fun execute(script:String,flags: Int = FLAG_NONE):Int
   fun execute(script:ByteArray,
               codeMode:LuaContext.CodeMode = LuaContext.CodeMode.TEXT_OR_BINARY,
-              flags:Int = FLAG_NOT_RETAIN_LUA
+              flags:Int = FLAG_NONE
   ):Int
   fun interrupt()
+  fun pause()
+  fun resume()
 
 
   /**
@@ -138,11 +140,12 @@ interface AutoLuaEngine: Observable<AutoLuaEngine.State> {
     IDLE(0),
     STARTING(1),
     RUNNING(2),
-    STOPPING(3);
-//    PAUSING(4),
-//    PAUSED(5);
+    STOPPING(3),
+    PAUSING(4),
+    PAUSED(5),
+    RESUMING(6);
     companion object {
-      fun fromInt(value: Int) = entries.first { it.value == value }
+      fun fromInt(value: Int) = entries.firstOrNull { it.value == value } ?: IDLE
     }
   }
 
@@ -158,7 +161,8 @@ interface AutoLuaEngine: Observable<AutoLuaEngine.State> {
   }
 
   interface CodeProvider {
-    data class Code(val type: LuaContext.CodeMode, val code:ByteArray) {
+    @Parcelize
+    data class Code(val type: LuaContext.CodeMode, val code:ByteArray) : Parcelable {
       val nType = type.value
       override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -185,7 +189,9 @@ interface AutoLuaEngine: Observable<AutoLuaEngine.State> {
   companion object{
     const val FLAG_NONE = 0
     const val FLAG_NEW_LUA = 0b00000001
-    const val FLAG_NOT_RETAIN_LUA = 0b00000010
+    const val FLAG_RETAIN_LUA = 0b00000010
+    @Deprecated("Matches C++ kNone (do not retain Lua state); use FLAG_NONE or FLAG_RETAIN_LUA")
+    const val FLAG_NOT_RETAIN_LUA = FLAG_NONE
   }
 
   interface Builder {

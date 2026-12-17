@@ -22,4 +22,6 @@ message AuthorizationRequest {
 message AuthorizationResponse {
   int32 code = 1;
   string message = 2;
+  uint32 protocol_version = 3;
+  string engine_version = 4;
 }

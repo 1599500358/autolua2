@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Build;
@@ -11,6 +12,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 
+import com.autolua.engine.conceal.DisplayManagerWrap;
 import com.autolua.engine.conceal.IWindowManager;
 import com.autolua.engine.conceal.SurfaceControlWrap;
 
@@ -31,6 +33,7 @@ public class DisplayImplement implements Display{
     private final Object imageMutex = new Object();
     private int recordDirection;
     private IBinder iBinder;
+    private VirtualDisplay virtualDisplay;
     private final Point nowSize;
     private final HandlerThread handlerThread;
     private final Handler handler;
@@ -96,18 +99,39 @@ public class DisplayImplement implements Display{
             }
         },handler);
 
-        SurfaceControlWrap.openTransaction();
-        try{
-            boolean secure = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || (Build.VERSION.SDK_INT == Build.VERSION_CODES.R && !"S"
-                    .equals(Build.VERSION.CODENAME));
-            if (iBinder == null)
-                iBinder = SurfaceControlWrap.createDisplay("AutoLua",secure);
-            SurfaceControlWrap.setDisplaySurface(iBinder,imageReader.getSurface());
-            SurfaceControlWrap.setDisplayLayerStack(iBinder,0);
-            SurfaceControlWrap.setDisplaySize(iBinder,width,height);
-            SurfaceControlWrap.setDisplayProjection(iBinder,0,new Rect(0,0, baseX, baseY),new Rect(0,0,width,height));
-        }finally {
-            SurfaceControlWrap.closeTransaction();
+        boolean useDisplayManager = Build.VERSION.SDK_INT >= 35 || virtualDisplay != null;
+        if (!useDisplayManager) {
+            try {
+                SurfaceControlWrap.openTransaction();
+                try {
+                    boolean secure = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || (Build.VERSION.SDK_INT == Build.VERSION_CODES.R && !"S"
+                            .equals(Build.VERSION.CODENAME));
+                    if (iBinder == null)
+                        iBinder = SurfaceControlWrap.createDisplay("AutoLua", secure);
+                    SurfaceControlWrap.setDisplaySurface(iBinder, imageReader.getSurface());
+                    SurfaceControlWrap.setDisplayLayerStack(iBinder, 0);
+                    SurfaceControlWrap.setDisplaySize(iBinder, width, height);
+                    SurfaceControlWrap.setDisplayProjection(iBinder, 0, new Rect(0, 0, baseX, baseY), new Rect(0, 0, width, height));
+                } finally {
+                    SurfaceControlWrap.closeTransaction();
+                }
+            } catch (Throwable surfaceErr) {
+                if (iBinder != null) {
+                    try { SurfaceControlWrap.destroyDisplay(iBinder); } catch (Throwable ignored) {}
+                    iBinder = null;
+                }
+                useDisplayManager = true;
+            }
+        }
+        if (useDisplayManager) {
+            if (virtualDisplay != null) {
+                DisplayManagerWrap.releaseVirtualDisplay(virtualDisplay);
+                virtualDisplay = null;
+            }
+            virtualDisplay = DisplayManagerWrap.createVirtualDisplay("AutoLua", width, height, 0, imageReader.getSurface());
+            if (virtualDisplay == null) {
+                throw new IllegalStateException("Failed to create VirtualDisplay via DisplayManager (API " + Build.VERSION.SDK_INT + ")");
+            }
         }
         update();
         return true;
@@ -145,6 +169,11 @@ public class DisplayImplement implements Display{
         if (isDestroy.compareAndSet(false,true))
         {
             handlerThread.interrupt();
+            if (virtualDisplay != null)
+            {
+                DisplayManagerWrap.releaseVirtualDisplay(virtualDisplay);
+                virtualDisplay = null;
+            }
             if (iBinder != null)
             {
                 SurfaceControlWrap.destroyDisplay(iBinder);
@@ -176,7 +205,7 @@ public class DisplayImplement implements Display{
 
     @Override
     public void update() {
-        if (iBinder == null)
+        if (iBinder == null && virtualDisplay == null)
             initialize(0,0);
         Image image;
         try{
@@ -187,8 +216,13 @@ public class DisplayImplement implements Display{
                 {
                     if (nowImage == null)
                     {
-                        imageMutex.wait();
-                        nowImage = imageReader.acquireLatestImage();
+                        for (int attempt = 0; attempt < 3 && nowImage == null; attempt++) {
+                            imageMutex.wait(2000);
+                            nowImage = imageReader.acquireLatestImage();
+                        }
+                        if (nowImage == null) {
+                            throw new IllegalStateException("Timed out waiting for display frame");
+                        }
                     }
                 }else {
                     if (nowImage != null)

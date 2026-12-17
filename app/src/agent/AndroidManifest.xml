@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <service
+            android:name=".debug.DebugServiceImp"
+            android:enabled="true"
+            android:exported="false" />
+
+        <activity
+            android:name=".activity.AgentActivity"
+            android:exported="false"
+            android:label="@string/title_activity_agent"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".activity.DebugActivity"
+            android:exported="false"
+            android:launchMode="singleTask" />
+    </application>
+
+</manifest>

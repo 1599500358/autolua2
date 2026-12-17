@@ -1,6 +1,8 @@
 package com.autolua.engine.core.root
 
 import android.content.Context
+import android.net.LocalServerSocket
+import android.net.LocalSocket
 import android.os.Parcel
 import android.os.Parcelable
 import android.util.Log
@@ -10,6 +12,8 @@ import com.autolua.engine.common.Observable
 import com.autolua.engine.common.ObservableImpOnMainThread
 import com.autolua.engine.common.Observer
 import com.autolua.engine.core.AutoLuaEngine
+import com.autolua.engine.core.AutoLuaEngineOnLocal
+import com.autolua.engine.core.backend.AdbShellEngineConnector
 import com.autolua.engine.common.Utils
 import com.autolua.engine.core.composite.CodeProvider
 import com.autolua.engine.core.composite.ResourceProvider
@@ -17,10 +21,15 @@ import com.autolua.engine.extension.display.Display
 import com.autolua.engine.extension.input.InputManager
 import com.autolua.engine.extension.node.UiAutomator
 import kotlinx.parcelize.Parcelize
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
-import java.util.Scanner
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 object Client {
   @Parcelize
@@ -29,7 +38,13 @@ object Client {
                           val className:String? = null):Parcelable
 
   class Builder(context:Context):AutoLuaEngine.Builder{
+    private val appPackageName = context.packageName
     private val packagePath = context.packageCodePath
+    private var shellCommand = "su"
+    private var useLocalSocket = true
+    private var cancelOnAdbShell = false
+    private var preAcceptedSocket: LocalSocket? = null
+    private var unexpectedDisconnectListener: (() -> Unit)? = null
     private val environments = mutableListOf<AutoLuaEngine.Environment<*>>()
     private val localServices = mutableListOf<LocalService>()
     private val remoteServices = mutableListOf<AutoLuaEngine.RemoteServerConfigure>()
@@ -37,6 +52,31 @@ object Client {
     private val codeProviders = CodeProvider()
     private val resourceProviders = ResourceProvider()
     private val observer = MyObserver()
+
+    fun setShellCommand(cmd: String): Builder {
+      shellCommand = cmd
+      return this
+    }
+
+    fun setUseLocalSocket(enabled: Boolean): Builder {
+      useLocalSocket = enabled
+      return this
+    }
+
+    fun setCancelOnAdbShell(enabled: Boolean): Builder {
+      cancelOnAdbShell = enabled
+      return this
+    }
+
+    fun attachAcceptedSocket(socket: LocalSocket): Builder {
+      preAcceptedSocket = socket
+      return this
+    }
+
+    fun setOnUnexpectedDisconnect(listener: (() -> Unit)?): Builder {
+      unexpectedDisconnectListener = listener
+      return this
+    }
     init{
       serviceManager.registerService(InvokePackage.CODE_PROVIDER,codeProviders,AutoLuaEngine.CodeProvider::class.java)
       serviceManager.registerService(InvokePackage.RESOURCE_PROVIDER,resourceProviders,AutoLuaEngine.ResourceProvider::class.java)
@@ -110,31 +150,108 @@ object Client {
 
 
     override fun build():AutoLuaEngine?{
-      val process =
-        RootProcessStarter()
-          .setPackagePath(packagePath)
-          .setStartClass(Server::class.java)
-          .start()
-          ?: return null
-      val transporter = TransportImp(process.errorStream,process.outputStream)
-      transporter.setOnOtherMessage {
-        log(it)
+      val existingSock = preAcceptedSocket
+      if (existingSock != null) {
+        val transporter: Transporter = LocalSocketTransport(existingSock)
+        return completeHandshake(null, transporter, drainStderr = false)
       }
+      val safePkg = appPackageName.replace(Regex("[^a-zA-Z0-9_.]"), "_")
+      val socketName = "autolua2_ipc_${safePkg}_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+      var serverSocket: LocalServerSocket? = if (useLocalSocket) {
+        runCatching { LocalServerSocket(socketName) }.onFailure {
+          Log.w(TAG, "Failed to bind LocalServerSocket ($socketName), falling back to stdio: ${it.message}")
+        }.getOrNull()
+      } else null
+
+      val starter = RootProcessStarter()
+        .setShellCommand(shellCommand)
+        .setPackagePath(packagePath)
+        .setStartClass(Server::class.java)
+      if (serverSocket != null) {
+        starter.setArgs(listOf("--socket=$socketName"))
+      }
+      val process = starter.start()
+      if (process == null) {
+        runCatching { serverSocket?.close() }
+        return null
+      }
+
+      val stdioTransporter = TransportImp(process.errorStream, process.outputStream)
+      stdioTransporter.setOnOtherMessage { log(it) }
+      var activeTransporter: Transporter = stdioTransporter
+      var drainStderr = false
+
+      val srvSock = serverSocket
+      if (srvSock != null) {
+        val cancelRoot = {
+          Log.i(TAG, "Cancelling pending root engine startup because ADB shell socket arrived")
+          runCatching { srvSock.close() }
+          runCatching { process.destroy() }
+          Unit
+        }
+        val removeListener = if (cancelOnAdbShell) {
+          val unsub = AdbShellEngineConnector.addOnSocketAcceptedListener(Runnable { cancelRoot() })
+          if (AdbShellEngineConnector.hasPendingSocket()) {
+            cancelRoot()
+          }
+          unsub
+        } else null
+        val hello = try {
+          stdioTransporter.rawRead()?.toString(Charsets.UTF_8)
+        } finally {
+          removeListener?.invoke()
+        }
+        if (hello == null) {
+          runCatching { srvSock.close() }
+          runCatching { process.destroy() }
+          return null
+        }
+        if (hello == "uds_ok") {
+          val accepted = try {
+            srvSock.accept()
+          } catch (t: Throwable) {
+            Log.e(TAG, "LocalServerSocket accept failed after uds_ok", t)
+            runCatching { srvSock.close() }
+            runCatching { process.destroy() }
+            return null
+          }
+          runCatching { srvSock.close() }
+          activeTransporter = LocalSocketTransport(accepted)
+          drainStderr = true
+          Log.i(TAG, "Connected root engine over LocalSocket UDS (@$socketName)")
+        } else {
+          Log.w(TAG, "Server requested stdio IPC fallback (hello=$hello)")
+          runCatching { srvSock.close() }
+        }
+      }
+
+      return completeHandshake(process, activeTransporter, drainStderr)
+    }
+
+    private fun completeHandshake(process: Process?, transporter: Transporter, drainStderr: Boolean): AutoLuaEngine? {
       val parcel = Parcel.obtain()
       parcel.writeValue(environments)
       parcel.writeValue(localServices)
       parcel.writeValue(remoteServices)
       val data = parcel.marshall()
       parcel.recycle()
-      transporter.rawWrite(data)
-      val result = transporter.rawRead() ?: return null
-      if(result.toString(Charsets.UTF_8) != "ok"){
+      try {
+        transporter.rawWrite(data)
+      } catch (t: Throwable) {
+        Log.e(TAG, "Failed to write engine init parcel", t)
+        runCatching { transporter.stop() }
+        runCatching { process?.destroy() }
+        return null
+      }
+      val result = transporter.rawRead()
+      if (result == null || result.toString(Charsets.UTF_8) != "ok") {
+        runCatching { transporter.stop() }
+        runCatching { process?.destroy() }
         return null
       }
       return Proxy.newProxyInstance(AutoLuaEngine::class.java.classLoader,
         arrayOf(AutoLuaEngine::class.java),
-        ClientInvocationHandler(process,transporter,
-          serviceManager,observer)
+        ClientInvocationHandler(process, transporter, serviceManager, observer, drainStderr, unexpectedDisconnectListener)
       ) as AutoLuaEngine
     }
   }
@@ -175,27 +292,54 @@ object Client {
     }
   }
 
-  private class ClientInvocationHandler(private val process:Process,
+  private class ClientInvocationHandler(private val process:Process?,
                                         private val transporter: Transporter,
                                         private val serviceManager: ServiceManager,
-    private val observer:MyObserver) : InvocationHandler {
+    private val observer:MyObserver,
+    private val drainStderr: Boolean,
+    private val onUnexpectedDisconnect: (() -> Unit)?) : InvocationHandler {
     private val dataCallbackManager = DataCallbackManager<Parcel>()
     private val proxyMethods = mutableMapOf<String,(Array<out Any>?)->Any?>()
     private val releasableName:String
-    private val stdOut = Thread {
-      try{
-        val scanner = Scanner(process.inputStream)
-        while(scanner.hasNextLine()){
-          log(scanner.nextLine())
+    private val destroying = AtomicBoolean(false)
+    private val disconnectFired = AtomicBoolean(false)
+    private val exitLatch = CountDownLatch(1)
+    private val stdOut: Thread? = process?.let { proc ->
+      Thread({
+        try{
+          val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+          while(true){
+            val line = reader.readLine() ?: break
+            log(line)
+          }
+        }catch (_:Exception){
+          if (!destroying.get()) {
+            Log.d(TAG,"read stdout ended")
+          }
         }
-      }catch (e:Exception){
-        Log.e(TAG,"read stdout error",e)
-      }
+      }, "AutoLua-Root-Stdout").apply { isDaemon = true }
     }
+    private val stdErr: Thread? = if (drainStderr && process != null) {
+      Thread({
+        try {
+          val reader = BufferedReader(InputStreamReader(process.errorStream, Charsets.UTF_8))
+          while (true) {
+            val line = reader.readLine() ?: break
+            log(line)
+          }
+        } catch (_: Exception) {
+          // ignore on shutdown
+        }
+      }, "AutoLua-Root-Stderr").apply { isDaemon = true }
+    } else null
     private val lastLastingIds = serviceManager.allIds().toSet()
 
     init {
       transporter.setOnMessage {
+        if (it.size == EXIT_BYTES.size && it.contentEquals(EXIT_BYTES)) {
+          exitLatch.countDown()
+          return@setOnMessage
+        }
         val parcel = Parcel.obtain()
         try{
           parcel.unmarshall(it,0,it.size)
@@ -211,9 +355,23 @@ object Client {
           parcel.recycle()
         }
       }
+      transporter.setOnClose {
+        exitLatch.countDown()
+        if (!destroying.get() && disconnectFired.compareAndSet(false, true)) {
+          Log.w(TAG, "Privileged engine IPC closed unexpectedly (EOF)")
+          dataCallbackManager.clear()
+          // Notify ENGINE IDLE first so DebugServiceImp can detect an unexpected crash while RUNNING.
+          observer.onUpdate(AutoLuaEngine.State.IDLE, AutoLuaEngine.Target.ENGINE.value)
+          observer.onUpdate(AutoLuaEngine.State.IDLE, AutoLuaEngine.Target.DEBUGGER.value)
+          observer.onUpdate(AutoLuaEngine.State.IDLE, AutoLuaEngine.Target.WORKER.value)
+          onUnexpectedDisconnect?.invoke()
+          globalUnexpectedDisconnectListener?.invoke()
+        }
+      }
       onInitProxyMethod()
       transporter.start()
-      stdOut.start()
+      stdOut?.start()
+      stdErr?.start()
       releasableName = Releasable::class.java.methods[0].name
     }
 
@@ -230,7 +388,27 @@ object Client {
     private val methodCache = MethodCache()
     private fun findMethod(servicePage: ServiceManager.ServicePage, method: String, args: Array<out Any>?): Method {
       val clazz = servicePage.interfaceClass
-      return methodCache.findMethod(clazz,method) ?: throw NoSuchMethodException("Method not found")
+      val argCount = args?.size ?: 0
+      val candidates = clazz.methods.filter { it.name == method && it.parameterTypes.size == argCount }
+      if (candidates.size == 1) {
+        return candidates[0]
+      }
+      if (candidates.size > 1 && args != null) {
+        val exact = candidates.firstOrNull { m ->
+          m.parameterTypes.indices.all { i ->
+            val arg = args[i] ?: return@all true
+            val pt = m.parameterTypes[i]
+            pt.isInstance(arg) ||
+              (pt == Int::class.javaPrimitiveType && arg is Int) ||
+              (pt == Long::class.javaPrimitiveType && arg is Long) ||
+              (pt == Boolean::class.javaPrimitiveType && arg is Boolean) ||
+              (pt == Double::class.javaPrimitiveType && arg is Double) ||
+              (pt == Float::class.javaPrimitiveType && arg is Float)
+          }
+        }
+        if (exact != null) return exact
+      }
+      return methodCache.findMethod(clazz,method) ?: throw NoSuchMethodException("Method not found: $method")
     }
 
 
@@ -292,10 +470,12 @@ object Client {
       if(proxyMethod != null){
         return proxyMethod(args)
       }
+      if (method.name == "destroy") {
+        destroying.set(true)
+      }
       val parcel = Parcel.obtain()
       parcel.writeByte(1)
-      val id = dataCallbackManager.create()
-      val invokePackage = InvokePackage(0u,id,method.name,args)
+      val invokePackage = InvokePackage(0u, 0, method.name, args)
       parcel.writeValue(invokePackage)
       val data = parcel.marshall()
       parcel.recycle()
@@ -303,41 +483,71 @@ object Client {
       if(method.name == "destroy"){
         return onDestroy()
       }
-      return null
+      return when (method.returnType) {
+        Int::class.javaPrimitiveType -> 0
+        Long::class.javaPrimitiveType -> 0L
+        Boolean::class.javaPrimitiveType -> false
+        Double::class.javaPrimitiveType -> 0.0
+        Float::class.javaPrimitiveType -> 0f
+        else -> null
+      }
     }
 
 
     private fun onDestroy(){
-      stdOut.interrupt()
-      transporter.stop()
-      val releaseThread = Thread {
-        try{
-          while (true){
-            val data = transporter.rawRead() ?: break
-            if(data.toString(Charsets.UTF_8) == "exit"){
-              break
-            }
-          }
-        }catch (e:Exception){
-          Log.d(TAG,"force exit process")
-        }
-        process.destroy()
-        dataCallbackManager.clear()
-        serviceManager.clear()
+      destroying.set(true)
+      try {
+        exitLatch.await(3000, TimeUnit.MILLISECONDS)
+      } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
       }
-      releaseThread.start()
-      releaseThread.join(3000)
-      if (releaseThread.isAlive) {
-        releaseThread.interrupt()
-      }
+      stdOut?.interrupt()
+      stdErr?.interrupt()
+      runCatching { transporter.stop() }
+      runCatching { process?.destroy() }
+      dataCallbackManager.clear()
+      serviceManager.clear()
     }
   }
+  private val EXIT_BYTES = "exit".toByteArray(Charsets.UTF_8)
   private const val TAG = "AutoLuaEngineClient"
   private const val DEBUG_LOG_HEADER = "debug:"
   private const val INFO_LOG_HEADER = "info:"
   private const val WARN_LOG_HEADER = "warn:"
   private const val ERROR_LOG_HEADER = "error:"
+  @Volatile
+  private var scriptLogListener: ((level: Int, source: String, line: Int, message: String) -> Unit)? = null
+  @Volatile
+  private var globalUnexpectedDisconnectListener: (() -> Unit)? = null
+
+  fun setUnexpectedDisconnectListener(listener: (() -> Unit)?) {
+    globalUnexpectedDisconnectListener = listener
+  }
+
+  fun setScriptLogListener(listener: ((level: Int, source: String, line: Int, message: String) -> Unit)?) {
+    scriptLogListener = listener
+  }
+
   private fun log(message:String){
+    if (message.startsWith(AutoLuaEngineOnLocal.SCRIPT_LOG_PREFIX)) {
+      try {
+        val obj = org.json.JSONObject(message.substring(AutoLuaEngineOnLocal.SCRIPT_LOG_PREFIX.length))
+        val level = obj.optInt("lv", 1)
+        val source = obj.optString("s", "")
+        val line = obj.optInt("ln", 0)
+        val text = obj.optString("m", "")
+        when (level) {
+          0 -> Log.d("AutoLuaScript", "[$source:$line] $text")
+          2 -> Log.w("AutoLuaScript", "[$source:$line] $text")
+          3 -> Log.e("AutoLuaScript", "[$source:$line] $text")
+          else -> Log.i("AutoLuaScript", "[$source:$line] $text")
+        }
+        scriptLogListener?.invoke(level, source, line, text)
+      } catch (e: Throwable) {
+        Log.w(TAG, "Failed to parse script log line", e)
+      }
+      return
+    }
     when {
       message.startsWith(DEBUG_LOG_HEADER) -> {
         val log = message.substring(DEBUG_LOG_HEADER.length)

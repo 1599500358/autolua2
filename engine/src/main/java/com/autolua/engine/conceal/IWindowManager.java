@@ -4,7 +4,6 @@ import android.app.Service;
 import android.graphics.Point;
 import android.os.Build;
 import android.os.IBinder;
-import android.os.ServiceManager;
 
 import java.lang.reflect.Method;
 
@@ -20,7 +19,11 @@ public final class IWindowManager {
             Class iWindowManagerStub = Class.forName("android.view.IWindowManager$Stub");
             Method asInterface = iWindowManagerStub.getDeclaredMethod(
                     "asInterface", IBinder.class);
-            IBinder iWindowManagerIBinder = ServiceManager.getService(Service.WINDOW_SERVICE);
+            // Resolve ServiceManager reflectively so R8 cannot inline the compile-time stub's
+            // throw new RuntimeException() body in minified release APKs.
+            Class<?> serviceManager = Class.forName("android.os.ServiceManager");
+            Method getService = serviceManager.getDeclaredMethod("getService", String.class);
+            IBinder iWindowManagerIBinder = (IBinder) getService.invoke(null, Service.WINDOW_SERVICE);
             iWindowManagerObject = asInterface.invoke(null,iWindowManagerIBinder);
             getBaseDisplaySize = iWindowManager.getDeclaredMethod(
                     "getBaseDisplaySize",int.class, Point.class);

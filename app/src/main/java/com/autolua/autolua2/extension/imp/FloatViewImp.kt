@@ -3,6 +3,8 @@ package com.autolua.autolua2.extension.imp
 import android.content.Context
 import android.graphics.PixelFormat
 import android.os.Build
+import android.provider.Settings
+import android.util.Log
 import android.view.WindowManager
 import android.widget.FrameLayout
 import com.autolua.autolua2.base.Path
@@ -58,22 +60,42 @@ class FloatViewImp(private val windowManager:WindowManager,
     }
   }
 
+  private fun canDrawOverlays(): Boolean {
+    return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+  }
+
   override fun show() {
     CoroutineScope(Dispatchers.Main).launch {
+      if (!::view.isInitialized || !::mln.isInitialized) return@launch
+      if (!canDrawOverlays()) {
+        Log.w("FloatViewImp", "Missing SYSTEM_ALERT_WINDOW permission; skipping show()")
+        return@launch
+      }
       if (!showing) {
-        windowManager.addView(view, layoutParams)
-        showing = true
-        mln.onResume()
+        try {
+          windowManager.addView(view, layoutParams)
+          showing = true
+          mln.onResume()
+        } catch (e: Throwable) {
+          Log.e("FloatViewImp", "Failed to add FloatView", e)
+          showing = false
+        }
       }
     }
   }
 
   override fun hide() {
     CoroutineScope(Dispatchers.Main).launch {
+      if (!::view.isInitialized || !::mln.isInitialized) return@launch
       if (showing) {
-        windowManager.removeView(view)
-        showing = false
-        mln.onPause()
+        try {
+          windowManager.removeView(view)
+        } catch (e: Throwable) {
+          Log.w("FloatViewImp", "Failed to remove FloatView", e)
+        } finally {
+          showing = false
+          mln.onPause()
+        }
       }
     }
   }
@@ -82,8 +104,12 @@ class FloatViewImp(private val windowManager:WindowManager,
     CoroutineScope(Dispatchers.Main).launch {
       layoutParams.x = x
       layoutParams.y = y
-      if (showing) {
-        windowManager.updateViewLayout(view, layoutParams)
+      if (showing && ::view.isInitialized) {
+        try {
+          windowManager.updateViewLayout(view, layoutParams)
+        } catch (e: Throwable) {
+          Log.w("FloatViewImp", "Failed to update position", e)
+        }
       }
     }
   }
@@ -92,14 +118,19 @@ class FloatViewImp(private val windowManager:WindowManager,
     CoroutineScope(Dispatchers.Main).launch {
       layoutParams.width = width
       layoutParams.height = height
-      if (showing) {
-        windowManager.updateViewLayout(view, layoutParams)
+      if (showing && ::view.isInitialized) {
+        try {
+          windowManager.updateViewLayout(view, layoutParams)
+        } catch (e: Throwable) {
+          Log.w("FloatViewImp", "Failed to update size", e)
+        }
       }
     }
   }
 
   override fun setContent(url: String) {
     CoroutineScope(Dispatchers.Main).launch {
+      if (!::mln.isInitialized) return@launch
       val initData = decodeUrl(url)
       mln.setData(initData)
     }
@@ -111,18 +142,30 @@ class FloatViewImp(private val windowManager:WindowManager,
 
   override fun onRelease() {
     CoroutineScope(Dispatchers.Main).launch {
-      if (showing) {
-        windowManager.removeView(view)
+      if (showing && ::view.isInitialized) {
+        try {
+          windowManager.removeView(view)
+        } catch (e: Throwable) {
+          Log.w("FloatViewImp", "Failed to remove FloatView on release", e)
+        } finally {
+          showing = false
+        }
       }
-      mln.onDestroy()
+      if (::mln.isInitialized) {
+        mln.onDestroy()
+      }
     }
   }
 
   override fun setAlpha(alpha: Float) {
     CoroutineScope(Dispatchers.Main).launch {
       layoutParams.alpha = alpha
-      if (showing) {
-        windowManager.updateViewLayout(view, layoutParams)
+      if (showing && ::view.isInitialized) {
+        try {
+          windowManager.updateViewLayout(view, layoutParams)
+        } catch (e: Throwable) {
+          Log.w("FloatViewImp", "Failed to update alpha", e)
+        }
       }
     }
   }

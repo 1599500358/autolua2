@@ -16,5 +16,7 @@ public interface AutoLuaEngineState {
     int PAUSING = 4;
     @Constant
     int PAUSED = 5;
+    @Constant
+    int RESUMING = 6;
 }
 
