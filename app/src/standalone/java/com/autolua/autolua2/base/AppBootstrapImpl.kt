@@ -20,6 +20,7 @@ import com.autolua.autolua2.extension.imp.UserInterfaceImp
 import com.autolua.autolua2.project.StandaloneProjectInstaller
 import com.autolua.autolua2.project.StandaloneRuntimeConfig
 import com.autolua.autolua2.view.imp.FloatControllerImp
+import com.autolua.autolua2.view.imp.ProjectUiOverlay
 import com.autolua.engine.core.AutoLuaEngine
 import com.autolua.engine.core.AutoLuaEngineProxy
 import kotlinx.coroutines.CoroutineScope
@@ -154,8 +155,7 @@ object AppBootstrapImpl : AppBootstrap {
     }
   }
 
-  override fun onFloatOpenConfig(context: Context) {
-    val localRoot = Configure.localRootDir
+  private fun openHomeActivity(context: Context, localRoot: String?) {
     val intent = if (!localRoot.isNullOrBlank()) {
       Intent(context, HomeActivity::class.java).apply {
         putExtra(HomeActivity.EXTRA_PROJECT_ROOT, localRoot)
@@ -168,6 +168,31 @@ object AppBootstrapImpl : AppBootstrap {
       }
     }
     context.startActivity(intent)
+  }
+
+  override fun onFloatOpenConfig(context: Context) {
+    if (ProjectUiOverlay.isShowing && !ProjectUiOverlay.isWaiting) {
+      ProjectUiOverlay.hide()
+      return
+    }
+    val localRoot = Configure.localRootDir
+    if (ProjectUiOverlay.canDrawOverlay(context) &&
+      !localRoot.isNullOrBlank() &&
+      com.autolua.autolua2.base.ProjectUiHelper.hasUiEntry(localRoot)
+    ) {
+      val appCtx = context.applicationContext
+      ProjectUiOverlay.show(
+        context = appCtx,
+        rootDir = localRoot,
+        requestId = null,
+        updateConfigure = false,
+        title = displayTitle,
+        openHostLabel = "主页",
+        onOpenHost = { openHomeActivity(appCtx, localRoot) }
+      )
+      return
+    }
+    openHomeActivity(context, localRoot)
   }
 
   override fun createNotificationContentIntent(context: Context): Intent {

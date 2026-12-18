@@ -56,6 +56,30 @@ object DeclarativeUiRenderer {
     val applyFromConfig: (JSONObject) -> Unit
   )
 
+  private fun findActivity(ctx: Context): android.app.Activity? {
+    var cur: Context? = ctx
+    while (cur is android.content.ContextWrapper) {
+      if (cur is android.app.Activity) return cur
+      cur = cur.baseContext
+    }
+    return null
+  }
+
+  private fun showDialog(ctx: Context, builder: AlertDialog.Builder) {
+    val dialog = builder.create()
+    if (findActivity(ctx) == null) {
+      dialog.window?.setType(
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+          android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+          @Suppress("DEPRECATION")
+          android.view.WindowManager.LayoutParams.TYPE_PHONE
+        }
+      )
+    }
+    dialog.show()
+  }
+
   fun mount(context: Context, container: ViewGroup, projectRootDir: String, schemaFile: File): Handle {
     val schema = JSONObject(schemaFile.readText(Charsets.UTF_8))
     val root = if (projectRootDir.endsWith('/') || projectRootDir.endsWith('\\')) projectRootDir else "$projectRootDir/"
@@ -217,20 +241,22 @@ object DeclarativeUiRenderer {
           setSingleLine(true)
           setPadding(dp(16), dp(12), dp(16), dp(12))
         }
-        AlertDialog.Builder(context)
-          .setTitle("保存当前配置为预设")
-          .setView(input)
-          .setPositiveButton("保存") { _, _ ->
-            val raw = input.text?.toString()?.trim().orEmpty()
-            val safe = raw.replace(Regex("[\\\\/:*?\"<>|]+"), "_").trim()
-            if (safe.isEmpty()) return@setPositiveButton
-            scheduleSave(immediate = true)
-            writeJsonObject(File(presetsDir, "$safe.json"), config)
-            reloadPresets(safe)
-            Toast.makeText(context, "已保存预设：$safe", Toast.LENGTH_SHORT).show()
-          }
-          .setNegativeButton("取消", null)
-          .show()
+        showDialog(
+          context,
+          AlertDialog.Builder(context)
+            .setTitle("保存当前配置为预设")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+              val raw = input.text?.toString()?.trim().orEmpty()
+              val safe = raw.replace(Regex("[\\\\/:*?\"<>|]+"), "_").trim()
+              if (safe.isEmpty()) return@setPositiveButton
+              scheduleSave(immediate = true)
+              writeJsonObject(File(presetsDir, "$safe.json"), config)
+              reloadPresets(safe)
+              Toast.makeText(context, "已保存预设：$safe", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+        )
       })
 
       presetBar.addView(mkChipBtn("删除", "#475569") {
@@ -240,35 +266,39 @@ object DeclarativeUiRenderer {
           return@mkChipBtn
         }
         val name = presetNames.getOrNull(pos) ?: return@mkChipBtn
-        AlertDialog.Builder(context)
-          .setTitle("删除预设")
-          .setMessage("确定要删除预设「$name」吗？")
-          .setPositiveButton("删除") { _, _ ->
-            File(presetsDir, "$name.json").delete()
-            reloadPresets()
-            Toast.makeText(context, "已删除预设：$name", Toast.LENGTH_SHORT).show()
-          }
-          .setNegativeButton("取消", null)
-          .show()
+        showDialog(
+          context,
+          AlertDialog.Builder(context)
+            .setTitle("删除预设")
+            .setMessage("确定要删除预设「$name」吗？")
+            .setPositiveButton("删除") { _, _ ->
+              File(presetsDir, "$name.json").delete()
+              reloadPresets()
+              Toast.makeText(context, "已删除预设：$name", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+        )
       })
 
       presetBar.addView(mkChipBtn("重置", "#334155") {
-        AlertDialog.Builder(context)
-          .setTitle("重置默认配置")
-          .setMessage("将当前表单中的所有字段恢复为默认值？")
-          .setPositiveButton("重置") { _, _ ->
-            for (b in bindings) {
-              if (b.defaultValue != null) {
-                config.put(b.key, cloneJsonValue(b.defaultValue))
+        showDialog(
+          context,
+          AlertDialog.Builder(context)
+            .setTitle("重置默认配置")
+            .setMessage("将当前表单中的所有字段恢复为默认值？")
+            .setPositiveButton("重置") { _, _ ->
+              for (b in bindings) {
+                if (b.defaultValue != null) {
+                  config.put(b.key, cloneJsonValue(b.defaultValue))
+                }
               }
+              applyAllBindings()
+              scheduleSave(immediate = true)
+              reloadPresets()
+              Toast.makeText(context, "已恢复默认配置", Toast.LENGTH_SHORT).show()
             }
-            applyAllBindings()
-            scheduleSave(immediate = true)
-            reloadPresets()
-            Toast.makeText(context, "已恢复默认配置", Toast.LENGTH_SHORT).show()
-          }
-          .setNegativeButton("取消", null)
-          .show()
+            .setNegativeButton("取消", null)
+        )
       })
 
       outer.addView(presetBar)

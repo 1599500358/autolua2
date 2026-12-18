@@ -19,6 +19,7 @@ import com.autolua.autolua2.mln.provider.GlideImageProvider
 import com.autolua.autolua2.mln.ud.UI
 import com.autolua.autolua2.view.FloatController
 import com.autolua.autolua2.view.imp.FloatControllerImp
+import com.autolua.autolua2.view.imp.ProjectUiOverlay
 import com.autolua.autolua2.view.imp.ScriptLogStore
 import com.autolua.engine.core.AutoLuaEngine
 import com.autolua.engine.core.AutoLuaEngineProxy
@@ -152,6 +153,7 @@ class MainApp : android.app.Application() {
             if (hasScriptError) FloatController.State.ERROR else FloatController.State.IDLE
           )
           UserInterfaceImp.instance.clearManualStartFromUi()
+          ProjectUiOverlay.closeActiveWait(null, "cancel")
           ProjectActivity.closeActiveWait(null, "cancel")
         }
         AutoLuaEngine.State.STARTING -> {
@@ -194,6 +196,7 @@ class MainApp : android.app.Application() {
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
     FloatControllerImp.instance.onConfigurationChanged()
+    ProjectUiOverlay.onConfigurationChanged()
   }
 
   companion object {

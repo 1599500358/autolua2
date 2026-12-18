@@ -106,7 +106,13 @@ class UI(globals: Globals) {
 
   @LuaBridge
   fun close(result: String?) {
-    ProjectActivity.closeActiveWait(null, result?.takeIf { it.isNotBlank() } ?: "cancel")
+    val resolved = result?.takeIf { it.isNotBlank() } ?: "cancel"
+    if (com.autolua.autolua2.view.imp.ProjectUiOverlay.isWaiting) {
+      com.autolua.autolua2.view.imp.ProjectUiOverlay.closeActiveWait(null, resolved)
+    } else {
+      com.autolua.autolua2.view.imp.ProjectUiOverlay.hide()
+    }
+    ProjectActivity.closeActiveWait(null, resolved)
   }
 
   @LuaBridge

@@ -12,9 +12,14 @@ import com.autolua.autolua2.activity.SplashActivity
 import com.autolua.autolua2.debug.DebugServer
 import com.autolua.autolua2.debug.DebugServiceImp
 import com.autolua.autolua2.extension.imp.UserInterfaceImp
+import com.autolua.autolua2.view.imp.ProjectUiOverlay
 import com.autolua.engine.core.AutoLuaEngine
 import com.autolua.engine.core.AutoLuaEngineProxy
 import com.immomo.luanative.hotreload.HotReloadServer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -78,11 +83,41 @@ object AppBootstrapImpl : AppBootstrap {
     return true
   }
 
-  override fun onFloatOpenConfig(context: Context) {
+  private fun openAgentActivity(context: Context) {
     val intent = Intent(context, AgentActivity::class.java).apply {
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
     context.startActivity(intent)
+  }
+
+  override fun onFloatOpenConfig(context: Context) {
+    if (ProjectUiOverlay.isShowing && !ProjectUiOverlay.isWaiting) {
+      ProjectUiOverlay.hide()
+      return
+    }
+    val appCtx = context.applicationContext
+    if (ProjectUiOverlay.canDrawOverlay(appCtx) && Configure.isRemote) {
+      CoroutineScope(Dispatchers.IO).launch {
+        val root = resolveProjectUiRoot(appCtx)
+        withContext(Dispatchers.Main) {
+          if (!root.isNullOrBlank() && ProjectUiHelper.hasUiEntry(root)) {
+            ProjectUiOverlay.show(
+              context = appCtx,
+              rootDir = root,
+              requestId = null,
+              updateConfigure = false,
+              title = "脚本配置",
+              openHostLabel = "主页",
+              onOpenHost = { openAgentActivity(appCtx) }
+            )
+          } else {
+            openAgentActivity(appCtx)
+          }
+        }
+      }
+      return
+    }
+    openAgentActivity(context)
   }
 
   override fun createNotificationContentIntent(context: Context): Intent {

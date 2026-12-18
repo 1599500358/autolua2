@@ -941,6 +941,7 @@ class FloatControllerImp private constructor() : FloatController {
       hideInternal()
       hideHudInternal()
       logDrawer.hide()
+      ProjectUiOverlay.hide()
     }
   }
 

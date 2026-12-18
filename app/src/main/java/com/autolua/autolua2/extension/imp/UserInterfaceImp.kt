@@ -12,6 +12,7 @@ import com.autolua.autolua2.base.Configure
 import com.autolua.autolua2.base.ProjectUiHelper
 import com.autolua.autolua2.extension.FloatView
 import com.autolua.autolua2.extension.UserInterface
+import com.autolua.autolua2.view.imp.ProjectUiOverlay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -151,6 +152,7 @@ class UserInterfaceImp : UserInterface {
   }
 
   fun cancelAllProjectUiWaits() {
+    ProjectUiOverlay.closeActiveWait(null, "cancel")
     ProjectActivity.closeActiveWait(null, "cancel")
     requestConfigFiles.clear()
     for ((key, queue) in signals) {
@@ -181,6 +183,24 @@ class UserInterfaceImp : UserInterface {
     val cfgFile = File(rootDir, "res/config.json")
     ProjectUiHelper.ensureFileWritableByApp(cfgFile)
     requestConfigFiles[requestId] = cfgFile
+
+    // Prefer floating overlay window when overlay permission is granted so the UI hovers right
+    // over the active app/game without switching tasks or hitting background launch limits.
+    if (ProjectUiOverlay.canDrawOverlay(context)) {
+      val opened = ProjectUiOverlay.showSync(
+        context = context,
+        rootDir = rootDir,
+        requestId = requestId,
+        updateConfigure = false,
+        title = if (Configure.isRemote) "脚本配置" else AppBootstrapImpl.displayTitle
+      )
+      signals.remove(shownKey)
+      if (opened) {
+        Log.i(TAG, "Opened ProjectUiOverlay for script showUI (requestId=$requestId, remote=${Configure.isRemote})")
+        return "opened"
+      }
+      Log.w(TAG, "ProjectUiOverlay failed to open; falling back to ProjectActivity")
+    }
     return try {
       val intent = ProjectUiHelper.buildProjectActivityIntent(
         context,
@@ -231,10 +251,12 @@ class UserInterfaceImp : UserInterface {
     signals.remove(projectUiConfigKey(requestId))
     signals.remove(projectUiShownKey(requestId))?.offer(false)
     signals.remove(projectUiSignalKey(requestId))?.offer("cancel")
+    ProjectUiOverlay.closeActiveWait(requestId, "cancel")
     ProjectActivity.closeActiveWait(requestId, "cancel")
   }
 
   override fun onRelease() {
+    ProjectUiOverlay.closeActiveWait(null, "cancel")
     ProjectActivity.closeActiveWait(null, "cancel")
     requestConfigFiles.clear()
     for ((key, queue) in signals) {
